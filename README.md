@@ -120,7 +120,7 @@
 | `enable_cgroup_limits` | `false` | 实验：启用 `CFS_BANDWIDTH` / `CGROUP_PIDS`（`--cpus` / `--pids-limit`），自动应用 cgroup-limits kABI 补丁。**必须配合 `tag_suffix`**，否则拒绝运行 |
 | `enable_ntsync` | `true` | 集成 NTsync（`/dev/ntsync`，Wine / Proton / Winlator） |
 | `enable_extras` | `true` | 扩展：TTL target / NTFS3 |
-| `enable_usb_serial` | `false` | 额外 USB 串口驱动（CH341 / CP210x / PL2303）；开启时自动用 `-usb` tag |
+| `enable_usb_serial` | `false` | 额外 USB 串口驱动（CH341 / CP210x / PL2303 / FTDI）；开启时自动用 `-usb` tag |
 | `enable_bbr_default` | `false` | 默认拥塞控制设为 BBR（否则保持 cubic）；也可用 `BBR-enable` 模块运行时切换 |
 | `enable_nftables` | `false` | 集成 nftables（`NF_TABLES` + `NFT_*`，内建；保持 `struct net` ABI，不含 synproxy / flow offload）。开启且未给后缀时自动用 `-nft-test`（prerelease） |
 | `enable_nomount` | `true` | 集成 NoMount 内核（`CONFIG_NOMOUNT=y`，VFS 路径重定向）；`nm` / 元模块仍需单独安装 |
@@ -517,10 +517,12 @@ CONFIG_USB_SERIAL=y
 CONFIG_USB_SERIAL_CH341=y
 CONFIG_USB_SERIAL_CP210X=y
 CONFIG_USB_SERIAL_PL2303=y
+CONFIG_USB_SERIAL_FTDI_SIO=y
 ```
 
-- 只影响 CH340/CH341、CP210x、PL2303 三种芯片
-- **FTDI 和 CDC-ACM（Arduino / ESP32）不需要这个开关**：厂商 `vendor_dlkm` 自带 `ftdi_sio.ko`，内核自带 `cdc_acm`
+- 影响 CH340/CH341、CP210x、PL2303、FTDI 四种芯片
+- 因为 `usbserial` 编成内置，厂商 `usbserial.ko` / `ftdi_sio.ko` 会加载失败（duplicate symbol），所以 FTDI 也一并内置；dmesg 里的这两条 `Exec format error` 是无害噪音
+- CDC-ACM（Arduino / ESP32）不受影响，内核自带 `cdc_acm`
 - 开启后 tag 自动加 `-usb`（或 `-cgroup-usb`），不会覆盖默认稳定版
 
 验证：
@@ -603,7 +605,7 @@ BBR_SLOW_START_AFTER_IDLE=0
 | cgroup 限制 | `fix_cgroup_limits_kabi_6.6.89.patch` + `scripts/apply_cgroup_kabi_patch.py` 重定位 + `hummer_cgroup_test.config` | `pids_cgrp_id` / `CGROUP_SUBSYS_COUNT_ACTIVE` / `cfs_rq_bandwidth` / `CONFIG_CFS_BANDWIDTH=y` |
 | NTsync | `ntsync_base.patch` + `ntsync_compat_android15-6.6.patch` + `hummer_ntsync.config` | `drivers/misc/ntsync.c` / `CONFIG_NTSYNC=y` |
 | TTL / NTFS3 | `hummer_extras.config` | `CONFIG_NETFILTER_XT_TARGET_HL=y` / `CONFIG_NTFS3_FS=y` |
-| USB 串口 | `hummer_usbserial.config` | `USB_SERIAL` + `CH341` / `CP210X` / `PL2303` |
+| USB 串口 | `hummer_usbserial.config` | `USB_SERIAL` + `CH341` / `CP210X` / `PL2303` / `FTDI` |
 | BBR 默认 | `hummer_bbr.config`（选 `DEFAULT_BBR` + `DEFAULT_FQ`） | `DEFAULT_TCP_CONG="bbr"` / `DEFAULT_NET_SCH="fq"` |
 | nftables | `scripts/apply_nftables_netns_patch.py` + `hummer_nftables.config` | `net->nft` 0 处 / `gencursor` 在 `nftables_pernet` / `NF_TABLES=y` |
 | 辅助模块 | `modules/ntsync`、`modules/bbr` 打 zip | 随 Release 上传 |

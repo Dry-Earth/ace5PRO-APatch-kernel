@@ -68,7 +68,7 @@ Actions → **Build hummer kernel (LineageOS 24 + APatch)** → Run workflow。
 | `enable_droidspaces` | `true` | SYSVIPC kABI 补丁 + namespace / netfilter |
 | `enable_ntsync` | `true` | `/dev/ntsync`（Wine / Proton / Winlator） |
 | `enable_extras` | `true` | TTL target / NTFS3 |
-| `enable_usb_serial` | `false` | CH341 / CP210x / PL2303 |
+| `enable_usb_serial` | `false` | CH341 / CP210x / PL2303 / FTDI（内置 `USB_SERIAL`） |
 | `enable_bbr_default` | `false` | 默认 `bbr` + `fq` |
 | `enable_nftables` | `false` | nftables，保持 `struct net` ABI |
 | `enable_nomount` | `true` | 内核内建 NoMount（元模块仍需单独装） |

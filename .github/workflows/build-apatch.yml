@@ -47,7 +47,7 @@ on:
         type: boolean
         default: true
       enable_usb_serial:
-        description: "集成额外 USB 串口驱动（CH341 / CP210x / PL2303；会内置 USB_SERIAL）"
+        description: "集成额外 USB 串口驱动（CH341 / CP210x / PL2303 / FTDI；会内置 USB_SERIAL）"
         type: boolean
         default: false
       enable_bbr_default:
@@ -721,7 +721,8 @@ jobs:
           fi
           if [ "${ENABLE_USB_SERIAL}" = "true" ]; then
             opts="${opts} CONFIG_USB_SERIAL CONFIG_USB_SERIAL_CH341 \
-              CONFIG_USB_SERIAL_CP210X CONFIG_USB_SERIAL_PL2303"
+              CONFIG_USB_SERIAL_CP210X CONFIG_USB_SERIAL_PL2303 \
+              CONFIG_USB_SERIAL_FTDI_SIO"
           fi
           if [ "${ENABLE_BBR_DEFAULT}" = "true" ]; then
             opts="${opts} CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_DEFAULT CONFIG_DEFAULT_FQ"
@@ -871,6 +872,7 @@ jobs:
                   "CONFIG_USB_SERIAL_CH341": "y",
                   "CONFIG_USB_SERIAL_CP210X": "y",
                   "CONFIG_USB_SERIAL_PL2303": "y",
+                  "CONFIG_USB_SERIAL_FTDI_SIO": "y",
               })
           if os.environ.get("ENABLE_BBR_DEFAULT") == "true":
               expected_value.update({
@@ -1055,6 +1057,7 @@ jobs:
             echo "ntsync_enabled: ${ENABLE_NTSYNC}"
             echo "extras_enabled: ${ENABLE_EXTRAS}"
             echo "usb_serial_enabled: ${ENABLE_USB_SERIAL}"
+            echo "usb_serial_ftdi: $( [ "${ENABLE_USB_SERIAL}" = "true" ] && echo "built-in" || echo "vendor module" )"
             echo "bbr_default: ${ENABLE_BBR_DEFAULT}"
             echo "nftables_enabled: ${ENABLE_NFTABLES}"
             echo "nftables_synproxy: false"
@@ -1145,7 +1148,7 @@ jobs:
           - 扩展功能: $( [ "${ENABLE_EXTRAS}" = "true" ] && echo "TTL target / NTFS3" || echo "未启用" )
           - nftables: $( [ "${ENABLE_NFTABLES}" = "true" ] && echo "NF_TABLES + NFT_*（内建；不含 synproxy，保持 struct net ABI）" || echo "未启用" )
           - NoMount: $( [ "${ENABLE_NOMOUNT}" = "true" ] && echo "内核内建 CONFIG_NOMOUNT（仍需安装 NoMount 元模块）" || echo "未启用" )
-          - USB 串口: $( [ "${ENABLE_USB_SERIAL}" = "true" ] && echo "CH341 / CP210x / PL2303（内置 USB_SERIAL）" || echo "仅厂商提供的 FTDI" )
+          - USB 串口: $( [ "${ENABLE_USB_SERIAL}" = "true" ] && echo "CH341 / CP210x / PL2303 / FTDI（内置 USB_SERIAL）" || echo "仅厂商提供的 FTDI" )
           - BBR: $( [ "${ENABLE_BBR_DEFAULT}" = "true" ] && echo "默认拥塞控制 = bbr + fq" || echo "cubic（可装 BBR-enable 模块切换）" )
           - 辅助模块: NTsync-perm.zip（/dev/ntsync 权限）、BBR-enable.zip（运行时切换 BBR）、LogBox.zip（日志查看/导出/清理）
           - CVE-2026-43499: 6.6.144 上游已包含修复
