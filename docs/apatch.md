@@ -21,7 +21,7 @@ APatch 和 KernelSU / SukiSU 是两套不同的 root 方案：
 
 1. 按官方 LineageOS manifest 检出 kernel / modules / devicetrees；
 2. 从同一次构建的官方 `boot.img` 提取真实 `.config`（含 BTF）；
-3. 编译干净的 `Image`，保留 Droidspaces / NTsync / TTL / NTFS3 / USB 串口 / BBR / nftables / NoMount；
+3. 编译干净的 `Image`，保留 Droidspaces / cgroup limits / NTsync / TTL / NTFS3 / USB 串口 / BBR / nftables / NoMount；
 4. 用 magiskboot 重打包 `boot.img`；
 5. 可选：用官方 KernelPatch `kptools` + `kpimg` 预先注入 APatch；
 6. 下载官方签名的 APatch 管理器 APK，发布 Release。
@@ -43,6 +43,7 @@ Actions → **Build hummer kernel (LineageOS 24 + APatch)** → Run workflow。
 | `enable_bbr_default` | `false` | 默认 `bbr` + `fq` |
 | `enable_nftables` | `false` | nftables，保持 `struct net` ABI |
 | `enable_nomount` | `true` | 内核内建 NoMount（元模块仍需单独装） |
+| `enable_cgroup_limits` | `false` | 实验：`CFS_BANDWIDTH` / `CGROUP_PIDS`（`--cpus` / `--pids-limit`）；必须配合 `tag_suffix` |
 | `pre_patch_apatch` | `true` | 用 KernelPatch 预修补 `boot.img` |
 | `tag_suffix` | 空 | 例如 `-apatch-test`；`*-test` 会发成 prerelease |
 | `publish_release` | `true` | 是否创建 Release |

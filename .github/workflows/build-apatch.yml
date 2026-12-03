@@ -62,6 +62,10 @@ on:
         description: "集成 NoMount 内核支持（VFS 路径重定向；元模块仍需单独安装）"
         type: boolean
         default: true
+      enable_cgroup_limits:
+        description: "实验：启用 CFS_BANDWIDTH / CGROUP_PIDS（--cpus / --pids-limit，需真机验证）"
+        type: boolean
+        default: false
       pre_patch_apatch:
         description: "用官方 KernelPatch 预先修补 boot.img（不写 SuperKey，走管理器签名验证）"
         type: boolean
@@ -126,6 +130,7 @@ jobs:
       bbr_default: ${{ steps.meta.outputs.bbr_default }}
       nftables: ${{ steps.meta.outputs.nftables }}
       nomount: ${{ steps.meta.outputs.nomount }}
+      cgroup_limits: ${{ steps.meta.outputs.cgroup_limits }}
       tag_suffix: ${{ steps.meta.outputs.tag_suffix }}
       clang_sha: ${{ steps.meta.outputs.clang_sha }}
       apatch_manager_tag: ${{ steps.apatch.outputs.manager_tag }}
@@ -157,12 +162,21 @@ jobs:
           ENABLE_BBR_DEFAULT: ${{ inputs.enable_bbr_default }}
           ENABLE_NFTABLES: ${{ inputs.enable_nftables }}
           ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+          ENABLE_CGROUP_LIMITS: ${{ inputs.enable_cgroup_limits }}
           VARIANT: apatch
           TAG_SUFFIX: ${{ inputs.tag_suffix }}
           DEVICE: ${{ env.DEVICE }}
           LOS_VERSION: ${{ env.LOS_VERSION }}
         run: |
           set -euo pipefail
+          if [ "${ENABLE_CGROUP_LIMITS}" = "true" ] && [ "${ENABLE_DROIDSPACES}" != "true" ]; then
+            echo "::error::enable_cgroup_limits requires enable_droidspaces"
+            exit 1
+          fi
+          if [ "${ENABLE_CGROUP_LIMITS}" = "true" ] && [ -z "${TAG_SUFFIX:-}" ]; then
+            echo "::error::enable_cgroup_limits is experimental; set tag_suffix (e.g. -cgroup-test)"
+            exit 1
+          fi
           python3 scripts/resolve_build.py
 
       - name: Resolve official APatch manager and matching KernelPatch
@@ -287,6 +301,7 @@ jobs:
       ENABLE_BBR_DEFAULT: ${{ needs.resolve.outputs.bbr_default }}
       ENABLE_NFTABLES: ${{ needs.resolve.outputs.nftables }}
       ENABLE_NOMOUNT: ${{ needs.resolve.outputs.nomount }}
+      ENABLE_CGROUP_LIMITS: ${{ needs.resolve.outputs.cgroup_limits }}
       TAG_SUFFIX: ${{ needs.resolve.outputs.tag_suffix }}
       APATCH_MANAGER_TAG: ${{ needs.resolve.outputs.apatch_manager_tag }}
       APATCH_MANAGER_APK_NAME: ${{ needs.resolve.outputs.apatch_manager_apk_name }}
@@ -371,6 +386,23 @@ jobs:
           cd ws/common
           patch -p1 --forward < /tmp/droidspaces-sysvipc.patch
           grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' include/linux/sched.h
+
+      - name: Apply cgroup limits kABI patch (experimental)
+        if: ${{ needs.resolve.outputs.cgroup_limits == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CGROUP_KABI_REPO: Goldzxcbug/Droidspaces_Kernel_patch
+          CGROUP_KABI_COMMIT: dc0f76bedd790b7738e5695509297ee71ca4a2c2
+        run: |
+          set -euxo pipefail
+          gh api "repos/${CGROUP_KABI_REPO}/contents/cgroup_limits/fix_cgroup_limits_kabi_6.6.89.patch?ref=${CGROUP_KABI_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/cgroup-kabi.patch
+          grep -q 'CGROUP_SUBSYS_COUNT_ACTIVE' /tmp/cgroup-kabi.patch
+          python3 scripts/apply_cgroup_kabi_patch.py ws/common /tmp/cgroup-kabi.patch
+          grep -q 'pids_cgrp_id' ws/common/include/linux/cgroup-defs.h
+          grep -q 'cfs_rq_bandwidth' ws/common/kernel/sched/sched.h
+          test -z "$(find ws/common -name '*.rej' -print -quit)"
+          echo "cgroup limits kABI patch applied"
 
       - name: Apply NTsync driver patch
         if: ${{ needs.resolve.outputs.ntsync == 'true' }}
@@ -608,6 +640,7 @@ jobs:
           ENABLE_BBR_DEFAULT: ${{ needs.resolve.outputs.bbr_default }}
           ENABLE_NFTABLES: ${{ needs.resolve.outputs.nftables }}
           ENABLE_NOMOUNT: ${{ needs.resolve.outputs.nomount }}
+          ENABLE_CGROUP_LIMITS: ${{ needs.resolve.outputs.cgroup_limits }}
         run: |
           set -euxo pipefail
           export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
@@ -619,6 +652,9 @@ jobs:
           )
           if [ "${ENABLE_DROIDSPACES}" = "true" ]; then
             args+=(--fragment config/hummer_droidspaces.config)
+          fi
+          if [ "${ENABLE_CGROUP_LIMITS}" = "true" ]; then
+            args+=(--fragment config/hummer_cgroup_test.config)
           fi
           if [ "${ENABLE_NTSYNC}" = "true" ]; then
             args+=(--fragment config/hummer_ntsync.config)
@@ -652,6 +688,7 @@ jobs:
           ENABLE_BBR_DEFAULT: ${{ needs.resolve.outputs.bbr_default }}
           ENABLE_NFTABLES: ${{ needs.resolve.outputs.nftables }}
           ENABLE_NOMOUNT: ${{ needs.resolve.outputs.nomount }}
+          ENABLE_CGROUP_LIMITS: ${{ needs.resolve.outputs.cgroup_limits }}
         run: |
           set -euxo pipefail
           export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
@@ -686,6 +723,9 @@ jobs:
           if [ "${ENABLE_NOMOUNT}" = "true" ]; then
             opts="${opts} CONFIG_NOMOUNT"
           fi
+          if [ "${ENABLE_CGROUP_LIMITS}" = "true" ]; then
+            opts="${opts} CONFIG_CFS_BANDWIDTH CONFIG_CGROUP_PIDS"
+          fi
           for opt in ${opts}; do
             grep -q "^${opt}=y" .config || {
               echo "::error::missing ${opt} in .config"
@@ -702,7 +742,13 @@ jobs:
           fi
           if [ "${ENABLE_DROIDSPACES}" = "true" ]; then
             grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' include/linux/sched.h
-            if grep -q '^CONFIG_CFS_BANDWIDTH=y' .config || grep -q '^CONFIG_CGROUP_PIDS=y' .config; then
+            if [ "${ENABLE_CGROUP_LIMITS}" = "true" ]; then
+              # 实验模式：补丁必须真正改变了 cgroup/sched 结构
+              grep -q 'pids_cgrp_id' include/linux/cgroup-defs.h
+              grep -q 'CGROUP_SUBSYS_COUNT_ACTIVE' include/linux/cgroup-defs.h
+              grep -q 'cfs_rq_bandwidth' kernel/sched/sched.h
+              echo "cgroup limits kABI patch verified in tree"
+            elif grep -q '^CONFIG_CFS_BANDWIDTH=y' .config || grep -q '^CONFIG_CGROUP_PIDS=y' .config; then
               echo "::error::CONFIG_CFS_BANDWIDTH / CONFIG_CGROUP_PIDS must stay off on GKI"
               exit 1
             fi
@@ -797,6 +843,11 @@ jobs:
                   "CONFIG_TMPFS_POSIX_ACL": "y",
                   "CONFIG_NF_LOG_SYSLOG": "y",
                   "CONFIG_NF_LOG_IPV6": "y",
+              })
+          if os.environ.get("ENABLE_CGROUP_LIMITS") == "true":
+              expected_value.update({
+                  "CONFIG_CFS_BANDWIDTH": "y",
+                  "CONFIG_CGROUP_PIDS": "y",
               })
           if os.environ.get("ENABLE_EXTRAS") == "true":
               expected_value.update({
@@ -991,6 +1042,7 @@ jobs:
             echo "susfs_enabled: false"
             echo "kernelsu_enabled: false"
             echo "droidspaces_enabled: ${ENABLE_DROIDSPACES}"
+            echo "cgroup_limits_enabled: ${ENABLE_CGROUP_LIMITS}"
             echo "ntsync_enabled: ${ENABLE_NTSYNC}"
             echo "extras_enabled: ${ENABLE_EXTRAS}"
             echo "usb_serial_enabled: ${ENABLE_USB_SERIAL}"
@@ -1034,6 +1086,9 @@ jobs:
           if [ "${ENABLE_DROIDSPACES}" = "true" ]; then
             title="${title} + Droidspaces"
           fi
+          if [ "${ENABLE_CGROUP_LIMITS}" = "true" ]; then
+            title="${title} + cgroup limits"
+          fi
           if [ "${ENABLE_NTSYNC}" = "true" ]; then
             title="${title} + NTsync"
           fi
@@ -1076,6 +1131,7 @@ jobs:
           - APatch 预修补: $( [ "${PRE_PATCH_APATCH}" = "true" ] && echo "是（无 SuperKey，管理器签名验证模式）" || echo "否" )
           - SUSFS / KernelSU: 未启用（APatch 与 SukiSU 驱动互斥）
           - 容器支持: $( [ "${ENABLE_DROIDSPACES}" = "true" ] && echo "Droidspaces（SYSVIPC kABI 补丁 + namespace/netfilter 配置）" || echo "未启用" )
+          - cgroup 限制: $( [ "${ENABLE_CGROUP_LIMITS}" = "true" ] && echo "已启用 CFS_BANDWIDTH / CGROUP_PIDS（实验，含 cgroup-limits kABI 补丁）" || echo "未启用" )
           - NTsync: $( [ "${ENABLE_NTSYNC}" = "true" ] && echo "已启用（/dev/ntsync，Wine / Proton / Winlator）" || echo "未启用" )
           - 扩展功能: $( [ "${ENABLE_EXTRAS}" = "true" ] && echo "TTL target / NTFS3" || echo "未启用" )
           - nftables: $( [ "${ENABLE_NFTABLES}" = "true" ] && echo "NF_TABLES + NFT_*（内建；不含 synproxy，保持 struct net ABI）" || echo "未启用" )
