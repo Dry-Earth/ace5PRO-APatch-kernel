@@ -28,7 +28,36 @@ APatch 和 KernelSU / SukiSU 是两套不同的 root 方案：
 
 ## 触发方式
 
+### 自动：每天北京时间 12:00
+
+工作流已加入定时任务：
+
+```yaml
+schedule:
+  - cron: "0 4 * * *"   # 4:00 UTC = 12:00 北京时间
+```
+
+每次定时运行都会：
+
+1. 取最新 LineageOS 24.0 nightly；
+2. 取最新 APatch 管理器，并解析配套 KernelPatch；
+3. 固定按“全开版”构建：
+   `Droidspaces + cgroup limits + NTsync + extras + USB serial + BBR + nftables + NoMount`
+4. `tag_suffix=-full`，自动发布 Release。
+
+是否真的重新编译由 `resolve` 阶段的跳过逻辑决定：
+
+- 最新 nightly 日期没变，且 APatch / KernelPatch 版本没变 → 跳过
+- LineageOS 出了新 nightly → tag 日期变化，重新编译
+- APatch 管理器更新 → 即使日期相同，也会重建并覆盖同 tag 的 `-full` Release
+
+GitHub 的 `schedule` 使用 UTC，且高峰期可能有几分钟到几十分钟延迟；这里的 `0 4 * * *` 对应北京时间中午 12:00。
+
+### 手动
+
 Actions → **Build hummer kernel (LineageOS 24 + APatch)** → Run workflow。
+
+手动触发时可以用下面的开关自定义；定时任务不读取这些开关，固定全开。
 
 | 输入 | 默认 | 说明 |
 |---|---|---|
@@ -143,6 +172,26 @@ adb shell su -c 'cat /proc/kallsyms >/dev/null && echo kallsyms-ok'
 - APatch 预修补：`patched=true`，`root_superkey` 全 0
 - cgroup kABI、nftables ABI、KALLSYMS / KALLSYMS_ALL 校验全部通过
 - 未启用 SUSFS / KernelSU
+
+## CRC 检查
+
+APatch 的 `kptools` 只往 kernel 末尾追加 `kpimg` 并改启动入口，**不会改变编译期导出的符号 CRC**；真正需要关注 CRC 的是全开配置里的 cgroup limits 和 nftables：
+
+- cgroup：`CFS_BANDWIDTH` / `CGROUP_PIDS` 会改 `cfs_rq` / `cgroup_subsys_id`，必须配合 cgroup kABI 补丁
+- nftables：`NF_TABLES` 会往 `struct net` 加字段，必须配合 `scripts/apply_nftables_netns_patch.py`
+
+这两个补丁在现有 SukiSU 全开版上做过 `0 / 593` 模块 CRC 验证；APatch 工作流沿用同一套内核补丁，所以**构建期风险相同**。不过 APatch 全开版本身还没有用设备上的 593 个 `.ko` 做一遍最终对照。
+
+建议：
+
+1. 日常使用：全开版可以直接刷，先看 `dmesg` 有没有 `disagrees about version of symbol`；
+2. 正式发布/长期使用：用 `crc-test.yml` 生成 `vmlinux-crc.txt`，再从手机拉 `/vendor_dlkm/lib/modules` + `/system_dlkm/lib/modules`，运行：
+
+```bash
+python3 scripts/compare_vmlinux_crc.py vmlinux-crc.txt <modules-root>
+```
+
+当前自动发布流程**不包含 CRC 门禁**。如果要把 CRC 做成发布前必过项，需要额外加一个 `vmlinux` 构建 + 对照任务。
 
 ## 相关链接
 

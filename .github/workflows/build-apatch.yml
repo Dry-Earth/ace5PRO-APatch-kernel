@@ -82,12 +82,16 @@ on:
         description: "即使该构建的 Release 已存在也重新编译"
         type: boolean
         default: false
+  schedule:
+    # 每天北京时间 12:00（GitHub Actions cron 使用 UTC，4:00 UTC = 12:00 CST）
+    # 定时任务固定走“全开版”：所有 enable_* 为 true，tag_suffix=-full，自动发布。
+    - cron: "0 4 * * *"
 
 permissions:
   contents: write
 
 concurrency:
-  group: hummer-apatch-${{ github.ref }}-${{ inputs.tag_suffix || 'default' }}
+  group: hummer-apatch-${{ github.ref }}-${{ github.event_name == 'schedule' && 'full' || inputs.tag_suffix || 'default' }}
   cancel-in-progress: false
 
 env:
@@ -155,16 +159,16 @@ jobs:
           BOOT_IMG_URL: ${{ inputs.boot_img_url }}
           BUILD_DATE: ${{ inputs.build_date }}
           ENABLE_SUSFS: "false"
-          ENABLE_DROIDSPACES: ${{ inputs.enable_droidspaces }}
-          ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
-          ENABLE_EXTRAS: ${{ inputs.enable_extras }}
-          ENABLE_USB_SERIAL: ${{ inputs.enable_usb_serial }}
-          ENABLE_BBR_DEFAULT: ${{ inputs.enable_bbr_default }}
-          ENABLE_NFTABLES: ${{ inputs.enable_nftables }}
-          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
-          ENABLE_CGROUP_LIMITS: ${{ inputs.enable_cgroup_limits }}
+          ENABLE_DROIDSPACES: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_droidspaces }}
+          ENABLE_NTSYNC: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_ntsync }}
+          ENABLE_EXTRAS: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_extras }}
+          ENABLE_USB_SERIAL: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_usb_serial }}
+          ENABLE_BBR_DEFAULT: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_bbr_default }}
+          ENABLE_NFTABLES: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_nftables }}
+          ENABLE_NOMOUNT: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_nomount }}
+          ENABLE_CGROUP_LIMITS: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_cgroup_limits }}
           VARIANT: apatch
-          TAG_SUFFIX: ${{ inputs.tag_suffix }}
+          TAG_SUFFIX: ${{ github.event_name == 'schedule' && '-full' || inputs.tag_suffix }}
           DEVICE: ${{ env.DEVICE }}
           LOS_VERSION: ${{ env.LOS_VERSION }}
         run: |
@@ -244,8 +248,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.meta.outputs.tag }}
-          FORCE: ${{ inputs.force }}
+          FORCE: ${{ github.event_name == 'schedule' && 'false' || inputs.force }}
           APATCH_TAG_CURRENT: ${{ steps.apatch.outputs.manager_tag }}
+          APATCH_SHA_CURRENT: ${{ steps.apatch.outputs.apk_sha256 }}
           KP_CURRENT: ${{ steps.apatch.outputs.kp_version }}
         run: |
           set -euo pipefail
@@ -261,19 +266,23 @@ jobs:
           fi
 
           old_apatch=""
+          old_sha=""
           old_kp=""
           rm -rf /tmp/old-release-info
           if gh release download "${TAG}" --pattern build-info.txt --dir /tmp/old-release-info --clobber >/dev/null 2>&1; then
             old_apatch=$(awk -F': ' '/^apatch_manager:/{print $2; exit}' /tmp/old-release-info/build-info.txt)
+            old_sha=$(awk -F': ' '/^manager_apk_sha256:/{print $2; exit}' /tmp/old-release-info/build-info.txt)
             old_kp=$(awk -F': ' '/^kernelpatch_version:/{print $2; exit}' /tmp/old-release-info/build-info.txt)
           fi
-          echo "existing APatch: ${old_apatch:-unknown} KernelPatch ${old_kp:-unknown}"
-          echo "current  APatch: ${APATCH_TAG_CURRENT} KernelPatch ${KP_CURRENT}"
-          if [ "${old_apatch}" = "${APATCH_TAG_CURRENT}" ] && [ "${old_kp}" = "${KP_CURRENT}" ]; then
-            echo "Release ${TAG} already up to date (APatch/KernelPatch unchanged)."
+          echo "existing APatch: ${old_apatch:-unknown} ${old_sha:-unknown} KernelPatch ${old_kp:-unknown}"
+          echo "current  APatch: ${APATCH_TAG_CURRENT} ${APATCH_SHA_CURRENT} KernelPatch ${KP_CURRENT}"
+          if [ "${old_apatch}" = "${APATCH_TAG_CURRENT}" ] \
+             && [ "${old_sha}" = "${APATCH_SHA_CURRENT}" ] \
+             && [ "${old_kp}" = "${KP_CURRENT}" ]; then
+            echo "Release ${TAG} already up to date (APatch manager/KernelPatch unchanged)."
             echo "skip=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "APatch or KernelPatch changed, rebuilding ${TAG}"
+            echo "APatch manager or KernelPatch changed, rebuilding ${TAG}"
             echo "skip=false" >> "${GITHUB_OUTPUT}"
           fi
 
@@ -312,7 +321,7 @@ jobs:
       KPTOOLS_SHA256: ${{ needs.resolve.outputs.kptools_sha256 }}
       KPIMG_URL: ${{ needs.resolve.outputs.kpimg_url }}
       KPIMG_SHA256: ${{ needs.resolve.outputs.kpimg_sha256 }}
-      PRE_PATCH_APATCH: ${{ inputs.pre_patch_apatch }}
+      PRE_PATCH_APATCH: ${{ github.event_name == 'schedule' && 'true' || inputs.pre_patch_apatch }}
       NOMOUNT_COMMIT: dcd77d03e9912f397a586d7da81694d1628f170e
     steps:
       - name: Free disk space
@@ -973,7 +982,7 @@ jobs:
           echo "APatch KernelPatch requirements OK (KALLSYMS + KALLSYMS_ALL)"
 
       - name: Pre-patch boot.img with KernelPatch (manager signature mode)
-        if: ${{ inputs.pre_patch_apatch == true }}
+        if: ${{ github.event_name == 'schedule' || inputs.pre_patch_apatch == true }}
         run: |
           set -euxo pipefail
           mkdir -p apatchwork
@@ -1076,7 +1085,7 @@ jobs:
             apatch-ikconfig.txt
 
       - name: Publish GitHub Release
-        if: ${{ inputs.publish_release == true }}
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release == true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}

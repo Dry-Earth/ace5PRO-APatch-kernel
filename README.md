@@ -97,7 +97,7 @@
 
 ## 🤖 工作流使用指南
 
-仓库里只有配置和 workflow；内核源码在构建时按官方 `build-manifest.xml` 现拉。主工作流是 **`.github/workflows/build.yml`**（`Build hummer kernel (LineageOS 24 + SukiSU Nova)`）；APatch 使用独立的 **`.github/workflows/build-apatch.yml`**（`Build hummer kernel (LineageOS 24 + APatch)`），不内置 `CONFIG_KSU`，详细说明见 [`docs/apatch.md`](docs/apatch.md)。
+仓库里只有配置和 workflow；内核源码在构建时按官方 `build-manifest.xml` 现拉。主工作流是 **`.github/workflows/build.yml`**（`Build hummer kernel (LineageOS 24 + SukiSU Nova)`）；APatch 使用独立的 **`.github/workflows/build-apatch.yml`**（`Build hummer kernel (LineageOS 24 + APatch)`），不内置 `CONFIG_KSU`，每天北京时间 12:00 自动检查 LineageOS / APatch 更新并发布全开版。详细说明见 [`docs/apatch.md`](docs/apatch.md)。
 
 ### 触发方式
 
