@@ -136,6 +136,14 @@ adb shell su -c 'cat /proc/kallsyms >/dev/null && echo kallsyms-ok'
 
 真机刷入后还需要确认：APatch 管理器能授权 root、模块可安装、重启后 root 保持。
 
+2026-12-03 的“全开版”发布（Actions run `47138577060`）：
+
+- Release tag：`lineage-24.0-20261127-hummer-apatch-full`
+- 功能：Droidspaces + cgroup limits + NTsync + extras + USB serial + BBR + nftables + NoMount
+- APatch 预修补：`patched=true`，`root_superkey` 全 0
+- cgroup kABI、nftables ABI、KALLSYMS / KALLSYMS_ALL 校验全部通过
+- 未启用 SUSFS / KernelSU
+
 ## 相关链接
 
 - APatch: https://github.com/bmax121/APatch
