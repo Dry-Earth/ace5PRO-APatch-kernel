@@ -1,5 +1,7 @@
 # Hummer Kernel (GKI 6.6)
 
+> **APatch 分支（WIP）**：本仓库是 `oneplus-sukisu-lineageos24` 的最新代码快照，Actions 自动任务已禁用。APatch 与 SukiSU/SUSFS 是两套不同的 root 方案；APatch 适配与 SUSFS 兼容性仍在验证中，当前快照不要直接当作 APatch 内核发布。
+
 [![Build Kernel](https://github.com/Dry-Earth/oneplus-sukisu-lineageos24/actions/workflows/build.yml/badge.svg)](https://github.com/Dry-Earth/oneplus-sukisu-lineageos24/actions)
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL%202.0-blue.svg)](https://opensource.org/licenses/GPL-2.0)
 [![Android](https://img.shields.io/badge/Android-17-green.svg)](https://www.android.com/)
