@@ -1,0 +1,412 @@
+name: CRC test (cgroup limits kABI)
+
+# 只做分析，不发布：
+#   1. 用 20261127 的官方 config + 容器 fragment
+#   2. 额外开启 CONFIG_CFS_BANDWIDTH / CONFIG_CGROUP_PIDS
+#   3. 编译 vmlinux，提取导出符号 CRC
+# 然后本地拿它和手机里 vendor 模块的 __versions 对比，统计 CRC 冲突。
+#
+# 模式：
+#   stock                    纯官方配置（基线）
+#   droidspaces              容器支持（当前正式版配置）
+#   droidspaces-cgroup       容器 + 两个 cgroup 限制，不做任何修复（预期大量失配）
+#   droidspaces-cgroup-kabi  容器 + 两个 cgroup 限制 + Goldzxcbug 的 kABI 修复补丁
+#   droidspaces-ntsync       容器 + NTsync 驱动（验证新增符号不影响原厂模块 CRC）
+#   droidspaces-extras       容器 + NTsync + TTL/NTFS3 + USB 串口（同上）
+#   droidspaces-nftables     容器 + nftables（验证 struct net 布局不变）
+#   droidspaces-nomount      容器 + NoMount 内核支持（验证新增代码不影响已有 CRC）
+#
+# 另有 module-coverage 任务：拉取设备树 modules.load 列表，与
+# config/device-tree-modules.txt（基线）和 config/device-modules.txt（设备快照）比对。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVICE: hummer
+  LOS_BRANCH: lineage-24.0
+  BUILD_DATE: "20261127"
+  KERNEL_REPO: LineageOS/android_kernel_oneplus_sm8750
+  MODULES_REPO: LineageOS/android_kernel_oneplus_sm8750-modules
+  DEVICETREES_REPO: LineageOS/android_kernel_oneplus_sm8750-devicetrees
+  KERNEL_SHA: 01ee97578159bc9cb2a60f559d20510ce33add6a
+  MODULES_SHA: 95464088e045bdbe2c81d2f8e27dcfc8698a0df1
+  DEVICETREES_SHA: d77b6851f0db0d2dcf8cae500489316353ee51d6
+  BOOT_URL: https://mirrorbits.lineageos.org/full/hummer/20261127/boot.img
+  MAGISK_APK_URL: https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+  MAGISK_SHA256: 89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7
+  CLANG_REV: clang-r596125
+  CLANG_SHA: 29182889399818f97baa65ea238c80e8117981eb
+  CGROUP_KABI_REPO: Goldzxcbug/Droidspaces_Kernel_patch
+  CGROUP_KABI_COMMIT: dc0f76bedd790b7738e5695509297ee71ca4a2c2
+
+jobs:
+  crc:
+    name: CRC (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [stock, droidspaces, droidspaces-cgroup, droidspaces-cgroup-kabi, droidspaces-ntsync, droidspaces-extras, droidspaces-nftables, droidspaces-nomount]
+    steps:
+      - name: Free disk space
+        run: |
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h
+
+      - name: Checkout build repo
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves zip unzip \
+            lz4 bzip2 xz-utils zstd build-essential python3 cpio rsync
+          pahole --version
+
+      - name: Download clang r596125
+        run: |
+          set -euxo pipefail
+          base="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive"
+          urls=(
+            "${base}/${CLANG_SHA}/${CLANG_REV}.tar.gz"
+            "${base}/refs/heads/android17-release/${CLANG_REV}.tar.gz"
+            "${base}/refs/heads/android17-qpr1-release/${CLANG_REV}.tar.gz"
+            "${base}/refs/heads/android17-qpr2-release/${CLANG_REV}.tar.gz"
+          )
+          ok=0
+          for attempt in 1 2 3; do
+            for url in "${urls[@]}"; do
+              echo "==> attempt ${attempt}: ${url}"
+              rm -f /tmp/clang.tar.gz
+              if ! curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 -o /tmp/clang.tar.gz "${url}"; then
+                continue
+              fi
+              if ! gzip -t /tmp/clang.tar.gz; then
+                echo "::warning::corrupt gzip from ${url}, retrying"
+                continue
+              fi
+              rm -rf clang-stock
+              mkdir -p clang-stock
+              if tar -xzf /tmp/clang.tar.gz -C clang-stock; then
+                ok=1
+                break
+              fi
+              echo "::warning::tar failed for ${url}, retrying"
+            done
+            if [ "${ok}" = "1" ]; then
+              break
+            fi
+            sleep 10
+          done
+          test "${ok}" = "1"
+          clang-stock/bin/clang --version | grep -q 'r596125'
+
+      - name: Checkout kernel, modules and devicetrees
+        run: |
+          set -euxo pipefail
+          mkdir -p ws
+
+          git init -q ws/common
+          git -C ws/common remote add origin "https://github.com/${KERNEL_REPO}.git"
+          if ! git -C ws/common fetch -q --depth 1 --no-tags origin "${KERNEL_SHA}"; then
+            git -C ws/common fetch -q --no-tags --depth 200 origin "${LOS_BRANCH}"
+          fi
+          git -C ws/common checkout -q "${KERNEL_SHA}"
+          test "$(git -C ws/common rev-parse HEAD)" = "${KERNEL_SHA}"
+          rm -rf ws/common/.git
+
+          git init -q ws/sm8750-modules
+          git -C ws/sm8750-modules remote add origin "https://github.com/${MODULES_REPO}.git"
+          if ! git -C ws/sm8750-modules fetch -q --depth 1 --no-tags origin "${MODULES_SHA}"; then
+            git -C ws/sm8750-modules fetch -q --no-tags --depth 200 origin "${LOS_BRANCH}"
+          fi
+          git -C ws/sm8750-modules checkout -q "${MODULES_SHA}"
+          test "$(git -C ws/sm8750-modules rev-parse HEAD)" = "${MODULES_SHA}"
+          rm -rf ws/sm8750-modules/.git
+
+          git init -q ws/sm8750-devicetrees
+          git -C ws/sm8750-devicetrees remote add origin "https://github.com/${DEVICETREES_REPO}.git"
+          if ! git -C ws/sm8750-devicetrees fetch -q --depth 1 --no-tags origin "${DEVICETREES_SHA}"; then
+            git -C ws/sm8750-devicetrees fetch -q --no-tags --depth 200 origin "${LOS_BRANCH}"
+          fi
+          git -C ws/sm8750-devicetrees checkout -q "${DEVICETREES_SHA}"
+          test "$(git -C ws/sm8750-devicetrees rev-parse HEAD)" = "${DEVICETREES_SHA}"
+          rm -rf ws/sm8750-devicetrees/.git
+
+      - name: Apply Droidspaces SYSVIPC kABI patch
+        if: matrix.mode != 'stock'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DROIDSPACES_COMMIT: 77e63323c937ae69e260aa8432d6f664997312c1
+        run: |
+          set -euxo pipefail
+          gh api "repos/ravindu644/Droidspaces-OSS/contents/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch?ref=${DROIDSPACES_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/droidspaces-sysvipc.patch
+          grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' /tmp/droidspaces-sysvipc.patch
+          cd ws/common
+          patch -p1 --forward < /tmp/droidspaces-sysvipc.patch
+          grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' include/linux/sched.h
+
+      - name: Apply cgroup limits kABI patch (experimental)
+        if: matrix.mode == 'droidspaces-cgroup-kabi'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          gh api "repos/${CGROUP_KABI_REPO}/contents/cgroup_limits/fix_cgroup_limits_kabi_6.6.89.patch?ref=${CGROUP_KABI_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/cgroup-kabi.patch
+          grep -q 'CGROUP_SUBSYS_COUNT_ACTIVE' /tmp/cgroup-kabi.patch
+          python3 scripts/apply_cgroup_kabi_patch.py ws/common /tmp/cgroup-kabi.patch
+          grep -q 'pids_cgrp_id' ws/common/include/linux/cgroup-defs.h
+          grep -q 'cfs_rq_bandwidth' ws/common/kernel/sched/sched.h
+          test -z "$(find ws/common -name '*.rej' -print -quit)"
+
+      - name: Apply NTsync driver patch
+        if: matrix.mode == 'droidspaces-ntsync' || matrix.mode == 'droidspaces-extras'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NTSYNC_COMMIT: dc0f76bedd790b7738e5695509297ee71ca4a2c2
+        run: |
+          set -euxo pipefail
+          base="repos/Goldzxcbug/Droidspaces_Kernel_patch/contents/NTsync"
+          gh api "${base}/ntsync_base.patch?ref=${NTSYNC_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/ntsync-base.patch
+          gh api "${base}/ntsync_compat_android15-6.6.patch?ref=${NTSYNC_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/ntsync-compat.patch
+          printf '\n' >> /tmp/ntsync-base.patch
+          printf '\n' >> /tmp/ntsync-compat.patch
+          cd ws/common
+          patch -p1 --forward < /tmp/ntsync-base.patch
+          patch -p1 --forward < /tmp/ntsync-compat.patch
+          test -e drivers/misc/ntsync.c
+          grep -q 'obj-$(CONFIG_NTSYNC)' drivers/misc/Makefile
+
+      - name: Apply nftables netns patch (keep struct net ABI)
+        if: matrix.mode == 'droidspaces-nftables'
+        run: |
+          set -euxo pipefail
+          python3 scripts/apply_nftables_netns_patch.py ws/common
+          if grep -rq 'net->nft' \
+            ws/common/include/net/netfilter/nf_tables.h \
+            ws/common/net/netfilter/nf_tables_api.c \
+            ws/common/net/netfilter/nf_tables_core.c; then
+            echo "::error::net->nft references left after patch"
+            exit 1
+          fi
+          grep -q 'struct netns_nftables' ws/common/include/net/netns/nftables.h
+          grep -q 'u8[[:space:]]*gencursor;' ws/common/include/net/netfilter/nf_tables.h
+
+      - name: Integrate NoMount kernel support
+        if: matrix.mode == 'droidspaces-nomount'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOMOUNT_REPO: maxsteeel/nomount
+          NOMOUNT_COMMIT: dcd77d03e9912f397a586d7da81694d1628f170e
+        run: |
+          set -euxo pipefail
+          git init -q ws/nomount
+          git -C ws/nomount remote add origin "https://github.com/${NOMOUNT_REPO}.git"
+          if ! git -C ws/nomount fetch -q --depth 1 --no-tags origin "${NOMOUNT_COMMIT}"; then
+            git -C ws/nomount fetch -q --no-tags --depth 200 origin master
+          fi
+          git -C ws/nomount checkout -q "${NOMOUNT_COMMIT}"
+          test "$(git -C ws/nomount rev-parse HEAD)" = "${NOMOUNT_COMMIT}"
+          grep -q 'config NOMOUNT' ws/nomount/kernel/src/Kconfig
+          python3 scripts/integrate_nomount.py ws/common ws/nomount/kernel/src
+          test -e ws/common/fs/nomount/nomount.c
+          grep -q 'fs/nomount/Kconfig' ws/common/fs/Kconfig
+          grep -q 'CONFIG_NOMOUNT' ws/common/fs/Makefile
+
+      - name: Download official boot.img and magiskboot
+        run: |
+          set -euxo pipefail
+          mkdir -p bootwork
+          curl -fL --retry 3 --retry-all-errors --connect-timeout 20 -A "Mozilla/5.0" \
+            -o bootwork/stock-boot.img "${BOOT_URL}"
+          curl -fL --retry 3 --retry-all-errors -o Magisk.apk "${MAGISK_APK_URL}"
+          echo "${MAGISK_SHA256}  Magisk.apk" | sha256sum -c -
+          unzip -o Magisk.apk lib/x86_64/libmagiskboot.so -d magisk
+          install -m 755 magisk/lib/x86_64/libmagiskboot.so bootwork/magiskboot
+
+      - name: Extract official kernel config
+        run: |
+          set -euxo pipefail
+          cd bootwork
+          ./magiskboot unpack stock-boot.img
+          if ! sh ../ws/common/scripts/extract-ikconfig kernel > stock.config 2> extract.err \
+             || ! grep -q '^CONFIG_' stock.config; then
+            rm -f kernel.raw
+            ./magiskboot decompress kernel kernel.raw || cp kernel kernel.raw
+            sh ../ws/common/scripts/extract-ikconfig kernel.raw > stock.config
+          fi
+          test -s stock.config
+          grep -q '^CONFIG_DEBUG_INFO_BTF=y' stock.config
+          echo "stock config: $(grep -c '^CONFIG_' stock.config) options"
+
+      - name: Prepare config (${{ matrix.mode }})
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euxo pipefail
+          export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
+          args=(--stock bootwork/stock.config --localversion=-4k-g01ee97578159 --out ws/common/.config)
+          case "${MODE}" in
+            stock)
+              args+=(--fragment config/hummer_empty.config)
+              ;;
+            droidspaces)
+              args+=(--fragment config/hummer_droidspaces.config)
+              ;;
+            droidspaces-cgroup)
+              args+=(--fragment config/hummer_droidspaces.config
+                     --fragment config/hummer_cgroup_test.config)
+              ;;
+            droidspaces-cgroup-kabi)
+              args+=(--fragment config/hummer_droidspaces.config
+                     --fragment config/hummer_cgroup_test.config)
+              ;;
+            droidspaces-ntsync)
+              args+=(--fragment config/hummer_droidspaces.config
+                     --fragment config/hummer_ntsync.config)
+              ;;
+            droidspaces-extras)
+              args+=(--fragment config/hummer_droidspaces.config
+                     --fragment config/hummer_ntsync.config
+                     --fragment config/hummer_extras.config
+                     --fragment config/hummer_usbserial.config)
+              ;;
+            droidspaces-nftables)
+              args+=(--fragment config/hummer_droidspaces.config
+                     --fragment config/hummer_nftables.config)
+              ;;
+            droidspaces-nomount)
+              args+=(--fragment config/hummer_droidspaces.config
+                     --fragment config/hummer_nomount.config)
+              ;;
+            *)
+              echo "unknown mode: ${MODE}"
+              exit 1
+              ;;
+          esac
+          python3 scripts/prepare_config.py "${args[@]}"
+          cd ws/common
+          make ARCH=arm64 LLVM=1 olddefconfig
+          if [ "${MODE}" = "droidspaces-cgroup" ] || [ "${MODE}" = "droidspaces-cgroup-kabi" ]; then
+            grep -q '^CONFIG_CFS_BANDWIDTH=y' .config
+            grep -q '^CONFIG_CGROUP_PIDS=y' .config
+            echo "cgroup limits enabled"
+          fi
+          grep -q '^CONFIG_SYSVIPC=y' .config || echo "SYSVIPC not set (stock mode)"
+          if [ "${MODE}" = "droidspaces-ntsync" ]; then
+            grep -q '^CONFIG_NTSYNC=y' .config
+            echo "ntsync enabled"
+          fi
+          if [ "${MODE}" = "droidspaces-extras" ]; then
+            grep -q '^CONFIG_NTSYNC=y' .config
+            grep -q '^CONFIG_NETFILTER_XT_TARGET_HL=y' .config
+            grep -q '^CONFIG_NTFS3_FS=y' .config
+            grep -q '^CONFIG_USB_SERIAL_CH341=y' .config
+            echo "extras enabled"
+          fi
+          if [ "${MODE}" = "droidspaces-nftables" ]; then
+            grep -q '^CONFIG_NF_TABLES=y' .config
+            grep -q '^CONFIG_NF_TABLES_INET=y' .config
+            grep -q '^CONFIG_NFT_NAT=y' .config
+            if grep -q '^CONFIG_NF_FLOW_TABLE=y' .config; then
+              echo "::error::NF_FLOW_TABLE adds struct netns_ft to struct net"
+              exit 1
+            fi
+            if grep -q '^CONFIG_NFT_FLOW_OFFLOAD=y' .config; then
+              echo "::error::NFT_FLOW_OFFLOAD requires NF_FLOW_TABLE"
+              exit 1
+            fi
+            if grep -q '^CONFIG_SYN_COOKIES=y' .config; then
+              echo "::error::SYN_COOKIES changes struct tcp_request_sock_ops and 119 symbol CRCs"
+              exit 1
+            fi
+            if grep -q '^CONFIG_NFT_SYNPROXY=y' .config; then
+              echo "::error::NFT_SYNPROXY selects SYN_COOKIES"
+              exit 1
+            fi
+            echo "nftables enabled"
+          fi
+          if [ "${MODE}" = "droidspaces-nomount" ]; then
+            grep -q '^CONFIG_NOMOUNT=y' .config
+            test -e fs/nomount/nomount.c
+            echo "nomount enabled"
+          fi
+
+      - name: Build vmlinux
+        run: |
+          set -euxo pipefail
+          export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
+          cd ws/common
+          make ARCH=arm64 LLVM=1 -j"$(nproc)" vmlinux \
+            KERNELRELEASE="6.6.144-4k-g01ee97578159" \
+            KBUILD_BUILD_USER=nobody \
+            KBUILD_BUILD_HOST=android-build
+          ls -lh vmlinux System.map
+
+      - name: Extract exported symbol CRCs
+        run: |
+          set -euxo pipefail
+          python3 scripts/extract_vmlinux_crc.py ws/common/vmlinux > vmlinux-crc.txt
+          wc -l vmlinux-crc.txt
+          grep -q '^module_layout' vmlinux-crc.txt
+          head -3 vmlinux-crc.txt
+
+      - name: Upload CRC data
+        uses: actions/upload-artifact@v7
+        with:
+          name: crc-${{ matrix.mode }}
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: true
+          path: |
+            vmlinux-crc.txt
+            ws/common/System.map
+            bootwork/stock.config
+            ws/common/.config
+
+  module-coverage:
+    name: Module coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Fetch device tree module lists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEVICE_TREE_REPO: OnePlusAce5Pro-development/android_device_oneplus_sm8750-common
+          DEVICE_TREE_REF: 1a22fcf838e7c2071e31224fa4d62f625fca9c06
+        run: |
+          set -euxo pipefail
+          for f in modules.load modules.load.system_dlkm; do
+            gh api "repos/${DEVICE_TREE_REPO}/contents/$f?ref=${DEVICE_TREE_REF}" \
+              -H "Accept: application/vnd.github.raw" > "/tmp/$f"
+          done
+          wc -l /tmp/modules.load /tmp/modules.load.system_dlkm
+
+      - name: Compare module coverage
+        run: |
+          set -euxo pipefail
+          python3 scripts/check_module_coverage.py \
+            --device config/device-modules.txt \
+            --baseline config/device-tree-modules.txt \
+            --vendor /tmp/modules.load \
+            --system /tmp/modules.load.system_dlkm
