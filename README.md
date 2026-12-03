@@ -1,12 +1,12 @@
 # Hummer Kernel (GKI 6.6)
 
-> **APatch 分支（WIP）**：本仓库是 `oneplus-sukisu-lineageos24` 的最新代码快照，Actions 自动任务已禁用。APatch 与 SukiSU/SUSFS 是两套不同的 root 方案；APatch 适配与 SUSFS 兼容性仍在验证中，当前快照不要直接当作 APatch 内核发布。
+> **APatch 分支**：本仓库提供独立的 APatch 构建工作流 `.github/workflows/build-apatch.yml`。APatch 与 SukiSU/SUSFS 是两套不同的 root 方案；APatch 使用 KernelPatch 修补 `boot.img`，不内置 `CONFIG_KSU`。使用说明见 [`docs/apatch.md`](docs/apatch.md)。
 
 [![Build Kernel](https://github.com/Dry-Earth/oneplus-sukisu-lineageos24/actions/workflows/build.yml/badge.svg)](https://github.com/Dry-Earth/oneplus-sukisu-lineageos24/actions)
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL%202.0-blue.svg)](https://opensource.org/licenses/GPL-2.0)
 [![Android](https://img.shields.io/badge/Android-17-green.svg)](https://www.android.com/)
 
-面向 OnePlus Ace 5 Pro（hummer / PKR110）的自定义内核，基于 LineageOS 24.0 官方内核树构建，Root 方案为官方 **SukiSU Nova**，可选叠加 **SUSFS v2.4.0**。
+面向 OnePlus Ace 5 Pro（hummer / PKR110）的自定义内核，基于 LineageOS 24.0 官方内核树构建。两条独立构建线：**SukiSU Nova**（可选 SUSFS v2.4.0）与 **APatch**（KernelPatch 修补 boot.img）。
 
 > [!IMPORTANT]
 > **本内核仅适用于 LineageOS 24.0（Android 17）。** crDroid、ColorOS 等其他系统请勿刷入——底包与 LineageOS 严格对齐。
@@ -97,7 +97,7 @@
 
 ## 🤖 工作流使用指南
 
-仓库里只有配置和 workflow；内核源码在构建时按官方 `build-manifest.xml` 现拉。主工作流只有一条：**`.github/workflows/build.yml`**（`Build hummer kernel (LineageOS 24 + SukiSU Nova)`）。
+仓库里只有配置和 workflow；内核源码在构建时按官方 `build-manifest.xml` 现拉。主工作流是 **`.github/workflows/build.yml`**（`Build hummer kernel (LineageOS 24 + SukiSU Nova)`）；APatch 使用独立的 **`.github/workflows/build-apatch.yml`**（`Build hummer kernel (LineageOS 24 + APatch)`），不内置 `CONFIG_KSU`，详细说明见 [`docs/apatch.md`](docs/apatch.md)。
 
 ### 触发方式
 

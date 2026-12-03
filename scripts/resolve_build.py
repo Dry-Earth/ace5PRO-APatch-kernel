@@ -124,6 +124,11 @@ def main() -> int:
     parser.add_argument("--nftables", default=os.environ.get("ENABLE_NFTABLES", "false"))
     parser.add_argument("--nomount", default=os.environ.get("ENABLE_NOMOUNT", "true"))
     parser.add_argument("--tag-suffix", default=os.environ.get("TAG_SUFFIX", ""))
+    parser.add_argument(
+        "--variant",
+        default=os.environ.get("VARIANT", ""),
+        help="release variant name; defaults to sukisu-susfs/sukisu from --susfs",
+    )
     parser.add_argument("--out", default=os.environ.get("GITHUB_OUTPUT", ""))
     args = parser.parse_args()
 
@@ -139,7 +144,9 @@ def main() -> int:
     bbr_default = str(args.bbr_default).strip().lower() in ("1", "true", "yes", "on")
     nftables = str(args.nftables).strip().lower() in ("1", "true", "yes", "on")
     nomount = str(args.nomount).strip().lower() in ("1", "true", "yes", "on")
-    variant = "sukisu-susfs" if susfs else "sukisu"
+    variant = args.variant.strip() or ("sukisu-susfs" if susfs else "sukisu")
+    if not re.fullmatch(r"[-A-Za-z0-9._]+", variant):
+        raise SystemExit("variant may only contain letters, digits, '-', '_' and '.'")
 
     if args.boot_img_url:
         # 手动给官方 boot.img 链接：优先用它，并尽量反推出日期 / manifest

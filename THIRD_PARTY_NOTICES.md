@@ -11,7 +11,9 @@
 | 组件 | 来源 | 版本 / 钉定 commit | 许可证 | 用途 |
 |---|---|---|---|---|
 | Linux kernel（LineageOS 分支） | https://github.com/LineageOS/android_kernel_oneplus_sm8750 | 按官方 `build-manifest.xml`（当前 `01ee9757…`） | GPL-2.0 WITH Linux-syscall-note | 内核源码；在其上应用 SUSFS / Droidspaces / NTsync / cgroup 补丁 |
-| SukiSU Nova | https://github.com/SukiSU-Nova/SukiSU-Nova | v3.0.0；驱动 `builtin-new` @ `5a3ec414…` | GPL-3.0 | Root 驱动；官方管理器 APK 原样分发 |
+| SukiSU Nova | https://github.com/SukiSU-Nova/SukiSU-Nova | v3.0.0；驱动 `builtin-new` @ `5a3ec414…` | GPL-3.0 | Root 驱动；官方管理器 APK 原样分发（仅 SukiSU 工作流） |
+| APatch | https://github.com/bmax121/APatch | 官方 latest release（构建时解析；当前 `11289`） | GPL-3.0 | APatch Root 管理器；官方签名 APK 原样分发 |
+| KernelPatch | https://github.com/bmax121/KernelPatch | 与 APatch 管理器配套（当前 `0.13.9`） | GPL-2.0 | `kptools` / `kpimg`；构建时预修补 boot.img（仅 APatch 工作流） |
 | SUSFS | https://gitlab.com/simonpunk/susfs4ksu | v2.4.0 @ `b41077f9…` | GPL-2.0 | 隐藏增强；构建时打 50 补丁 + 本地修复 |
 | Droidspaces patches | https://github.com/ravindu644/Droidspaces-OSS | SYSVIPC 补丁 @ `77e63323…` | GPL-3.0 | SYSVIPC kABI 补丁；容器配置参考 |
 | Goldzxcbug patches | https://github.com/Goldzxcbug/Droidspaces_Kernel_patch | @ `dc0f76be…` | MIT（Copyright (c) 2026 Gold bug） | cgroup-limits kABI 补丁、NTsync 驱动补丁 |
@@ -43,6 +45,7 @@ GPL 组件的完整许可证文本：
 - **Linux kernel**：应用 SUSFS、SYSVIPC kABI、cgroup limits kABI、NTsync 补丁，并使用官方 `boot.img` 提取的配置构建。
 - **SUSFS**：在官方 50 补丁基础上修复 `setprocattr` 对 `isolated_app` 返回 `EINVAL` 导致 WebView 白屏的问题。
 - **SukiSU Nova**：驱动按上游 `builtin-new` 构建，未修改驱动源码；管理器 APK 原样分发。
+- **APatch / KernelPatch**：APatch 工作流不修改 APatch / KernelPatch 源码；使用官方 `kptools` / `kpimg` 对编译好的 `boot.img` 做预注入，管理器 APK 原样分发。预注入不写入 SuperKey，使用 APatch 新版本的管理器签名验证模式。
 - **Goldzxcbug 补丁**：仅对 LineageOS 6.6.144 做 hunk 重定位（`scripts/apply_cgroup_kabi_patch.py`），不改变补丁语义。
 - **AnyKernel3**：仅修改 `anykernel.sh` 的设备名与 boot 分区路径，用于 hummer。
 - **NoMount**：构建时把上游 `kernel/src` 复制到 `fs/nomount/` 并在 `fs/Kconfig` / `fs/Makefile` 注册，源码未修改；用户态 `nm` / 元模块由用户自行安装，不随本仓库或 Release 分发。

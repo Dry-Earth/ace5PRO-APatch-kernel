@@ -1,0 +1,1152 @@
+name: Build hummer kernel (LineageOS 24 + APatch)
+
+# APatch 专用构建：
+#   1. 仍从官方 build-manifest.xml 解析 kernel / modules / devicetrees 的精确 commit
+#   2. 从同一次构建的官方 boot.img 提取真实 .config（含 BTF）
+#   3. 编译干净的 LineageOS 内核，不内置 KernelSU / SukiSU 驱动，也不打 SUSFS
+#   4. 打包 boot.img；可选用官方 KernelPatch kptools + kpimg 预先注入 APatch
+#   5. 发布 boot.img / APatch 管理器 / 辅助模块
+#
+# APatch 和 KernelSU/SukiSU 是两套 root 方案。APatch 通过 KernelPatch 在
+# boot.img 的 kernel 末尾注入 kpimg，因此本工作流只负责编译内核和打包 boot，
+# 不会把 CONFIG_KSU 编进内核，避免两套 root 驱动冲突。
+#
+# 预修补模式（pre_patch_apatch=true）不写入 SuperKey，使用 APatch 新版的
+# “管理器签名验证”模式；刷入后必须安装官方签名的 APatch 管理器才会获得 root。
+# 不预修补时，把 boot-<日期>-apatch.img 交给 APatch 管理器自行修补即可。
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_date:
+        description: "LineageOS 构建日期 YYYYMMDD（留空 = 最新 24.0 nightly）"
+        required: false
+        default: ""
+      manifest_url:
+        description: "可选：build-manifest.xml 完整链接（优先于 build_date）"
+        required: false
+        default: ""
+      boot_img_url:
+        description: "可选：官方 boot.img 完整链接（优先于上面两项，用它的配置）"
+        required: false
+        default: ""
+      apatch_ref:
+        description: "APatch 管理器 tag（留空 = 官方 latest release）"
+        required: false
+        default: ""
+      enable_droidspaces:
+        description: "集成 Droidspaces 容器支持（SYSVIPC kABI 补丁 + namespace/netfilter 配置）"
+        type: boolean
+        default: true
+      enable_ntsync:
+        description: "集成 NTsync（Windows NT 同步原语，Wine / Proton / Winlator 用）"
+        type: boolean
+        default: true
+      enable_extras:
+        description: "集成扩展：nftables / TTL target / NTFS3"
+        type: boolean
+        default: true
+      enable_usb_serial:
+        description: "集成额外 USB 串口驱动（CH341 / CP210x / PL2303；会内置 USB_SERIAL）"
+        type: boolean
+        default: false
+      enable_bbr_default:
+        description: "默认 TCP 拥塞控制设为 BBR（否则保持官方 cubic）"
+        type: boolean
+        default: false
+      enable_nftables:
+        description: "集成 nftables（NF_TABLES + NFT_*，保留 struct net ABI；不含 synproxy）"
+        type: boolean
+        default: false
+      enable_nomount:
+        description: "集成 NoMount 内核支持（VFS 路径重定向；元模块仍需单独安装）"
+        type: boolean
+        default: true
+      pre_patch_apatch:
+        description: "用官方 KernelPatch 预先修补 boot.img（不写 SuperKey，走管理器签名验证）"
+        type: boolean
+        default: true
+      tag_suffix:
+        description: "可选：Release tag 后缀（例如 -apatch-test，用于验证构建）"
+        required: false
+        default: ""
+      publish_release:
+        description: "是否创建 GitHub Release"
+        type: boolean
+        default: true
+      force:
+        description: "即使该构建的 Release 已存在也重新编译"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hummer-apatch-${{ github.ref }}-${{ inputs.tag_suffix || 'default' }}
+  cancel-in-progress: false
+
+env:
+  DEVICE: hummer
+  LOS_VERSION: "24.0"
+  LOS_BRANCH: lineage-24.0
+  KERNEL_REPO: LineageOS/android_kernel_oneplus_sm8750
+  MODULES_REPO: LineageOS/android_kernel_oneplus_sm8750-modules
+  DEVICETREES_REPO: LineageOS/android_kernel_oneplus_sm8750-devicetrees
+  # 官方 LineageOS 24 hummer Image 使用的 AOSP clang（banner: based on r596125）
+  CLANG_REV: clang-r596125
+  CLANG_SHA: 29182889399818f97baa65ea238c80e8117981eb
+  # Magisk 只用于提供 magiskboot（boot.img 解包/重打包）
+  MAGISK_APK_URL: https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+  MAGISK_SHA256: 89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7
+  APATCH_REPO: bmax121/APatch
+  KERNELPATCH_REPO: bmax121/KernelPatch
+
+jobs:
+  resolve:
+    name: Resolve LineageOS build and APatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      device: ${{ steps.meta.outputs.device }}
+      date: ${{ steps.meta.outputs.date }}
+      tag: ${{ steps.meta.outputs.tag }}
+      variant: ${{ steps.meta.outputs.variant }}
+      manifest_url: ${{ steps.meta.outputs.manifest_url }}
+      boot_url: ${{ steps.meta.outputs.boot_url }}
+      boot_sha256: ${{ steps.meta.outputs.boot_sha256 }}
+      kernel_sha: ${{ steps.meta.outputs.kernel_sha }}
+      modules_sha: ${{ steps.meta.outputs.modules_sha }}
+      devicetrees_sha: ${{ steps.meta.outputs.devicetrees_sha }}
+      droidspaces: ${{ steps.meta.outputs.droidspaces }}
+      ntsync: ${{ steps.meta.outputs.ntsync }}
+      extras: ${{ steps.meta.outputs.extras }}
+      usb_serial: ${{ steps.meta.outputs.usb_serial }}
+      bbr_default: ${{ steps.meta.outputs.bbr_default }}
+      nftables: ${{ steps.meta.outputs.nftables }}
+      nomount: ${{ steps.meta.outputs.nomount }}
+      tag_suffix: ${{ steps.meta.outputs.tag_suffix }}
+      clang_sha: ${{ steps.meta.outputs.clang_sha }}
+      apatch_manager_tag: ${{ steps.apatch.outputs.manager_tag }}
+      apatch_manager_apk_name: ${{ steps.apatch.outputs.apk_name }}
+      apatch_manager_apk_url: ${{ steps.apatch.outputs.apk_url }}
+      apatch_manager_apk_sha256: ${{ steps.apatch.outputs.apk_sha256 }}
+      kp_version: ${{ steps.apatch.outputs.kp_version }}
+      kptools_url: ${{ steps.apatch.outputs.kptools_url }}
+      kptools_sha256: ${{ steps.apatch.outputs.kptools_sha256 }}
+      kpimg_url: ${{ steps.apatch.outputs.kpimg_url }}
+      kpimg_sha256: ${{ steps.apatch.outputs.kpimg_sha256 }}
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Resolve manifest, boot.img and kernel revisions
+        id: meta
+        env:
+          MANIFEST_URL: ${{ inputs.manifest_url }}
+          BOOT_IMG_URL: ${{ inputs.boot_img_url }}
+          BUILD_DATE: ${{ inputs.build_date }}
+          ENABLE_SUSFS: "false"
+          ENABLE_DROIDSPACES: ${{ inputs.enable_droidspaces }}
+          ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
+          ENABLE_EXTRAS: ${{ inputs.enable_extras }}
+          ENABLE_USB_SERIAL: ${{ inputs.enable_usb_serial }}
+          ENABLE_BBR_DEFAULT: ${{ inputs.enable_bbr_default }}
+          ENABLE_NFTABLES: ${{ inputs.enable_nftables }}
+          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+          VARIANT: apatch
+          TAG_SUFFIX: ${{ inputs.tag_suffix }}
+          DEVICE: ${{ env.DEVICE }}
+          LOS_VERSION: ${{ env.LOS_VERSION }}
+        run: |
+          set -euo pipefail
+          python3 scripts/resolve_build.py
+
+      - name: Resolve official APatch manager and matching KernelPatch
+        id: apatch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APATCH_REPO: ${{ env.APATCH_REPO }}
+          KERNELPATCH_REPO: ${{ env.KERNELPATCH_REPO }}
+          APATCH_REF_INPUT: ${{ inputs.apatch_ref }}
+        run: |
+          set -euo pipefail
+          ref="${APATCH_REF_INPUT:-latest}"
+          if [ "${ref}" = "latest" ]; then
+            release_json=$(gh api "repos/${APATCH_REPO}/releases/latest")
+          else
+            release_json=$(gh api "repos/${APATCH_REPO}/releases/tags/${ref}")
+          fi
+
+          tag=$(printf '%s' "${release_json}" | jq -r '.tag_name // empty')
+          asset=$(printf '%s' "${release_json}" \
+            | jq -c '[.assets[] | select(.name | endswith(".apk"))] | first')
+          apk_name=$(printf '%s' "${asset}" | jq -r '.name // empty')
+          apk_url=$(printf '%s' "${asset}" | jq -r '.browser_download_url // empty')
+          apk_sha=$(printf '%s' "${asset}" | jq -r '.digest // empty' | sed 's/^sha256://')
+          test -n "${tag}" && test -n "${apk_name}" && test -n "${apk_url}" \
+            || { echo "::error::APatch release has no APK"; exit 1; }
+
+          # APatch 的 app/src/main/cpp/version 与它内置的 KernelPatch 版本一致；
+          # 按管理器 tag 读取，保证 kptools/kpimg 和管理器完全配套。
+          version_file=$(gh api \
+            "repos/${APATCH_REPO}/contents/app/src/main/cpp/version?ref=${tag}" \
+            -H "Accept: application/vnd.github.raw")
+          kp_version=$(printf '%s\n' "${version_file}" \
+            | awk '/^#define MAJOR/{m=$3} /^#define MINOR/{n=$3} /^#define PATCH/{p=$3} END{print m"."n"."p}')
+          printf '%s' "${kp_version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "::error::cannot parse KernelPatch version from APatch ${tag}: ${kp_version}"; exit 1; }
+
+          kp_json=$(gh api "repos/${KERNELPATCH_REPO}/releases/tags/${kp_version}")
+          kptools_asset=$(printf '%s' "${kp_json}" \
+            | jq -c '.assets[] | select(.name == "kptools-linux")')
+          kpimg_asset=$(printf '%s' "${kp_json}" \
+            | jq -c '.assets[] | select(.name == "kpimg-android")')
+          kptools_url=$(printf '%s' "${kptools_asset}" | jq -r '.browser_download_url // empty')
+          kptools_sha=$(printf '%s' "${kptools_asset}" | jq -r '.digest // empty' | sed 's/^sha256://')
+          kpimg_url=$(printf '%s' "${kpimg_asset}" | jq -r '.browser_download_url // empty')
+          kpimg_sha=$(printf '%s' "${kpimg_asset}" | jq -r '.digest // empty' | sed 's/^sha256://')
+          test -n "${kptools_url}" && test -n "${kpimg_url}" \
+            || { echo "::error::KernelPatch ${kp_version} is missing kptools-linux or kpimg-android"; exit 1; }
+
+          {
+            echo "manager_tag=${tag}"
+            echo "apk_name=${apk_name}"
+            echo "apk_url=${apk_url}"
+            echo "apk_sha256=${apk_sha}"
+            echo "kp_version=${kp_version}"
+            echo "kptools_url=${kptools_url}"
+            echo "kptools_sha256=${kptools_sha}"
+            echo "kpimg_url=${kpimg_url}"
+            echo "kpimg_sha256=${kpimg_sha}"
+          } | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Skip when this build already has a release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+          APATCH_TAG_CURRENT: ${{ steps.apatch.outputs.manager_tag }}
+          KP_CURRENT: ${{ steps.apatch.outputs.kp_version }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE}" = "true" ]; then
+            echo "force=true, rebuilding"
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "no existing release for ${TAG}"
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          old_apatch=""
+          old_kp=""
+          rm -rf /tmp/old-release-info
+          if gh release download "${TAG}" --pattern build-info.txt --dir /tmp/old-release-info --clobber >/dev/null 2>&1; then
+            old_apatch=$(awk -F': ' '/^apatch_manager:/{print $2; exit}' /tmp/old-release-info/build-info.txt)
+            old_kp=$(awk -F': ' '/^kernelpatch_version:/{print $2; exit}' /tmp/old-release-info/build-info.txt)
+          fi
+          echo "existing APatch: ${old_apatch:-unknown} KernelPatch ${old_kp:-unknown}"
+          echo "current  APatch: ${APATCH_TAG_CURRENT} KernelPatch ${KP_CURRENT}"
+          if [ "${old_apatch}" = "${APATCH_TAG_CURRENT}" ] && [ "${old_kp}" = "${KP_CURRENT}" ]; then
+            echo "Release ${TAG} already up to date (APatch/KernelPatch unchanged)."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "APatch or KernelPatch changed, rebuilding ${TAG}"
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  build:
+    name: Build APatch kernel
+    needs: resolve
+    if: ${{ needs.resolve.outputs.skip != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      DEVICE: ${{ needs.resolve.outputs.device }}
+      BUILD_DATE: ${{ needs.resolve.outputs.date }}
+      VARIANT: ${{ needs.resolve.outputs.variant }}
+      MANIFEST_URL: ${{ needs.resolve.outputs.manifest_url }}
+      BOOT_URL: ${{ needs.resolve.outputs.boot_url }}
+      BOOT_SHA256: ${{ needs.resolve.outputs.boot_sha256 }}
+      KERNEL_SHA: ${{ needs.resolve.outputs.kernel_sha }}
+      MODULES_SHA: ${{ needs.resolve.outputs.modules_sha }}
+      DEVICETREES_SHA: ${{ needs.resolve.outputs.devicetrees_sha }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      ENABLE_DROIDSPACES: ${{ needs.resolve.outputs.droidspaces }}
+      ENABLE_NTSYNC: ${{ needs.resolve.outputs.ntsync }}
+      ENABLE_EXTRAS: ${{ needs.resolve.outputs.extras }}
+      ENABLE_USB_SERIAL: ${{ needs.resolve.outputs.usb_serial }}
+      ENABLE_BBR_DEFAULT: ${{ needs.resolve.outputs.bbr_default }}
+      ENABLE_NFTABLES: ${{ needs.resolve.outputs.nftables }}
+      ENABLE_NOMOUNT: ${{ needs.resolve.outputs.nomount }}
+      TAG_SUFFIX: ${{ needs.resolve.outputs.tag_suffix }}
+      APATCH_MANAGER_TAG: ${{ needs.resolve.outputs.apatch_manager_tag }}
+      APATCH_MANAGER_APK_NAME: ${{ needs.resolve.outputs.apatch_manager_apk_name }}
+      APATCH_MANAGER_APK_URL: ${{ needs.resolve.outputs.apatch_manager_apk_url }}
+      APATCH_MANAGER_APK_SHA256: ${{ needs.resolve.outputs.apatch_manager_apk_sha256 }}
+      KP_VERSION: ${{ needs.resolve.outputs.kp_version }}
+      KPTOOLS_URL: ${{ needs.resolve.outputs.kptools_url }}
+      KPTOOLS_SHA256: ${{ needs.resolve.outputs.kptools_sha256 }}
+      KPIMG_URL: ${{ needs.resolve.outputs.kpimg_url }}
+      KPIMG_SHA256: ${{ needs.resolve.outputs.kpimg_sha256 }}
+      PRE_PATCH_APATCH: ${{ inputs.pre_patch_apatch }}
+      NOMOUNT_COMMIT: dcd77d03e9912f397a586d7da81694d1628f170e
+    steps:
+      - name: Free disk space
+        run: |
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h
+
+      - name: Checkout build repo
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves zip unzip \
+            lz4 bzip2 xz-utils zstd build-essential python3 cpio rsync
+          pahole --version
+
+      - name: Checkout kernel, modules and devicetrees at manifest revisions
+        run: |
+          set -euxo pipefail
+          mkdir -p ws
+
+          git init -q ws/common
+          git -C ws/common remote add origin "https://github.com/${KERNEL_REPO}.git"
+          if ! git -C ws/common fetch -q --depth 1 --no-tags origin "${KERNEL_SHA}"; then
+            echo "==> direct SHA fetch failed, fetching branch history"
+            git -C ws/common fetch -q --no-tags --depth 200 origin "${LOS_BRANCH}"
+          fi
+          git -C ws/common checkout -q "${KERNEL_SHA}"
+          test "$(git -C ws/common rev-parse HEAD)" = "${KERNEL_SHA}"
+          # 去掉 .git，避免 dirty 树让 setlocalversion 追加 "+" 导致 vermagic 不匹配
+          rm -rf ws/common/.git
+
+          git init -q ws/sm8750-modules
+          git -C ws/sm8750-modules remote add origin "https://github.com/${MODULES_REPO}.git"
+          if ! git -C ws/sm8750-modules fetch -q --depth 1 --no-tags origin "${MODULES_SHA}"; then
+            git -C ws/sm8750-modules fetch -q --no-tags --depth 200 origin "${LOS_BRANCH}"
+          fi
+          git -C ws/sm8750-modules checkout -q "${MODULES_SHA}"
+          test "$(git -C ws/sm8750-modules rev-parse HEAD)" = "${MODULES_SHA}"
+          rm -rf ws/sm8750-modules/.git
+
+          git init -q ws/sm8750-devicetrees
+          git -C ws/sm8750-devicetrees remote add origin "https://github.com/${DEVICETREES_REPO}.git"
+          if ! git -C ws/sm8750-devicetrees fetch -q --depth 1 --no-tags origin "${DEVICETREES_SHA}"; then
+            git -C ws/sm8750-devicetrees fetch -q --no-tags --depth 200 origin "${LOS_BRANCH}"
+          fi
+          git -C ws/sm8750-devicetrees checkout -q "${DEVICETREES_SHA}"
+          test "$(git -C ws/sm8750-devicetrees rev-parse HEAD)" = "${DEVICETREES_SHA}"
+          rm -rf ws/sm8750-devicetrees/.git
+
+          test -L ws/common/drivers/soc/oplus/boot
+          test -L ws/common/drivers/base/kernelFwUpdate
+
+      - name: Apply Droidspaces SYSVIPC kABI patch
+        if: ${{ needs.resolve.outputs.droidspaces == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DROIDSPACES_COMMIT: 77e63323c937ae69e260aa8432d6f664997312c1
+        run: |
+          set -euxo pipefail
+          gh api "repos/ravindu644/Droidspaces-OSS/contents/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch?ref=${DROIDSPACES_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/droidspaces-sysvipc.patch
+          grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' /tmp/droidspaces-sysvipc.patch
+          cd ws/common
+          patch -p1 --forward < /tmp/droidspaces-sysvipc.patch
+          grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' include/linux/sched.h
+
+      - name: Apply NTsync driver patch
+        if: ${{ needs.resolve.outputs.ntsync == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NTSYNC_REPO: Goldzxcbug/Droidspaces_Kernel_patch
+          NTSYNC_COMMIT: dc0f76bedd790b7738e5695509297ee71ca4a2c2
+        run: |
+          set -euxo pipefail
+          base="repos/${NTSYNC_REPO}/contents/NTsync"
+          gh api "${base}/ntsync_base.patch?ref=${NTSYNC_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/ntsync-base.patch
+          gh api "${base}/ntsync_compat_android15-6.6.patch?ref=${NTSYNC_COMMIT}" \
+            -H "Accept: application/vnd.github.raw" > /tmp/ntsync-compat.patch
+          grep -q 'config NTSYNC' /tmp/ntsync-compat.patch
+          grep -q 'NTSYNC_TYPE_SEM' /tmp/ntsync-base.patch
+          printf '\n' >> /tmp/ntsync-base.patch
+          printf '\n' >> /tmp/ntsync-compat.patch
+          cd ws/common
+          if [ ! -e drivers/misc/ntsync.c ]; then
+            patch -p1 --forward < /tmp/ntsync-base.patch
+            patch -p1 --forward < /tmp/ntsync-compat.patch
+          fi
+          test -e drivers/misc/ntsync.c
+          test -e include/uapi/linux/ntsync.h
+          grep -q 'obj-$(CONFIG_NTSYNC)' drivers/misc/Makefile
+          grep -q 'config NTSYNC' drivers/misc/Kconfig
+          echo "NTsync driver applied"
+
+      - name: Apply nftables netns patch (keep struct net ABI)
+        if: ${{ needs.resolve.outputs.nftables == 'true' }}
+        run: |
+          set -euxo pipefail
+          python3 scripts/apply_nftables_netns_patch.py ws/common
+          if grep -rq 'net->nft' \
+            ws/common/include/net/netfilter/nf_tables.h \
+            ws/common/net/netfilter/nf_tables_api.c \
+            ws/common/net/netfilter/nf_tables_core.c; then
+            echo "::error::net->nft references left after patch"
+            exit 1
+          fi
+          grep -q 'u8[[:space:]]*gencursor;' ws/common/include/net/netfilter/nf_tables.h
+          test -z "$(find ws/common -name '*.rej' -print -quit)"
+
+      - name: Integrate NoMount kernel support (built-in)
+        if: ${{ needs.resolve.outputs.nomount == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOMOUNT_REPO: maxsteeel/nomount
+          NOMOUNT_COMMIT: dcd77d03e9912f397a586d7da81694d1628f170e
+        run: |
+          set -euxo pipefail
+          git init -q ws/nomount
+          git -C ws/nomount remote add origin "https://github.com/${NOMOUNT_REPO}.git"
+          if ! git -C ws/nomount fetch -q --depth 1 --no-tags origin "${NOMOUNT_COMMIT}"; then
+            git -C ws/nomount fetch -q --no-tags --depth 200 origin master
+          fi
+          git -C ws/nomount checkout -q "${NOMOUNT_COMMIT}"
+          test "$(git -C ws/nomount rev-parse HEAD)" = "${NOMOUNT_COMMIT}"
+          grep -q 'config NOMOUNT' ws/nomount/kernel/src/Kconfig
+          python3 scripts/integrate_nomount.py ws/common ws/nomount/kernel/src
+          test -e ws/common/fs/nomount/nomount.c
+          grep -q 'fs/nomount/Kconfig' ws/common/fs/Kconfig
+          grep -q 'CONFIG_NOMOUNT' ws/common/fs/Makefile
+
+      - name: Verify CVE-2026-43499 user-ns fix is present
+        run: |
+          set -euxo pipefail
+          cd ws/common
+          grep -q 'waiter_task' kernel/locking/rtmutex.c
+          grep -q 'unlikely(ret < 0)' kernel/locking/rtmutex_api.c
+          echo "CVE-2026-43499 fix present in kernel ${KERNEL_SHA}"
+
+      - name: Download official boot.img
+        run: |
+          set -euxo pipefail
+          mkdir -p bootwork
+          urls=(
+            "${BOOT_URL}"
+            "https://mirrors.ustc.edu.cn/lineageos/full/${DEVICE}/${BUILD_DATE}/boot.img"
+          )
+          ok=0
+          for url in "${urls[@]}"; do
+            echo "==> ${url}"
+            if curl -fL --retry 3 --retry-all-errors --connect-timeout 20 \
+                 -A "Mozilla/5.0" -o bootwork/stock-boot.img "${url}"; then
+              if [ -z "${BOOT_SHA256}" ]; then
+                ok=1
+                break
+              fi
+              if echo "${BOOT_SHA256}  bootwork/stock-boot.img" | sha256sum -c -; then
+                ok=1
+                break
+              fi
+              echo "sha256 mismatch, trying next mirror"
+            fi
+          done
+          test "${ok}" = "1"
+          ls -lh bootwork/stock-boot.img
+
+      - name: Prepare magiskboot
+        # 不是安装 Magisk；只从 APK 里提取 x86_64 的 libmagiskboot.so 用于 boot.img 解包/重打包
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 --retry-all-errors -o Magisk.apk "${MAGISK_APK_URL}"
+          echo "${MAGISK_SHA256}  Magisk.apk" | sha256sum -c -
+          unzip -o Magisk.apk lib/x86_64/libmagiskboot.so -d magisk
+          install -m 755 magisk/lib/x86_64/libmagiskboot.so bootwork/magiskboot
+
+      - name: Extract official kernel config
+        run: |
+          set -euxo pipefail
+          cd bootwork
+          ./magiskboot unpack stock-boot.img
+          ls -lh kernel
+          if ! sh ../ws/common/scripts/extract-ikconfig kernel > stock.config 2> extract.err \
+             || ! grep -q '^CONFIG_' stock.config; then
+            echo "==> direct extraction failed, trying decompressed kernel"
+            cat extract.err || true
+            rm -f kernel.raw
+            ./magiskboot decompress kernel kernel.raw || cp kernel kernel.raw
+            sh ../ws/common/scripts/extract-ikconfig kernel.raw > stock.config
+          fi
+          test -s stock.config
+          grep -q '^CONFIG_IKCONFIG=y' stock.config
+          grep -q '^CONFIG_DEBUG_INFO_BTF=y' stock.config
+          grep -q '^CONFIG_KALLSYMS=y' stock.config
+          grep -q '^CONFIG_KALLSYMS_ALL=y' stock.config
+          echo "stock config: $(grep -c '^CONFIG_' stock.config) options"
+
+      - name: Resolve clang version from official kernel
+        id: clangver
+        env:
+          CLANG_SHA_MANIFEST: ${{ needs.resolve.outputs.clang_sha }}
+        run: |
+          set -euxo pipefail
+          cd bootwork
+          if [ ! -f kernel.raw ]; then
+            ./magiskboot decompress kernel kernel.raw >/dev/null 2>&1 || cp kernel kernel.raw
+          fi
+          banner="$(strings kernel.raw 2>/dev/null | grep -o 'based on r[0-9]\+' | head -n1 | sed 's/based on //' || true)"
+          if [ -n "${banner}" ]; then
+            rev="clang-${banner}"
+          else
+            rev="${CLANG_REV}"
+            echo "::warning::official kernel has no clang banner, fallback to ${rev}"
+          fi
+          sha="${CLANG_SHA_MANIFEST:-${CLANG_SHA}}"
+          echo "resolved clang: ${rev} @ ${sha}"
+          echo "CLANG_REV=${rev}" >> "${GITHUB_ENV}"
+          echo "CLANG_SHA=${sha}" >> "${GITHUB_ENV}"
+          echo "rev=${rev}" >> "${GITHUB_OUTPUT}"
+          cd ..
+
+      - name: Restore clang
+        id: clang-cache
+        uses: actions/cache@v5
+        with:
+          path: clang-stock
+          key: ${{ runner.os }}-clang-${{ steps.clangver.outputs.rev }}-${{ needs.resolve.outputs.clang_sha }}-v1
+
+      - name: Download clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        env:
+          CLANG_SHA_MANIFEST: ${{ needs.resolve.outputs.clang_sha }}
+        run: |
+          set -euxo pipefail
+          rev="${CLANG_REV}"
+          sha="${CLANG_SHA_MANIFEST:-${CLANG_SHA}}"
+          base="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive"
+          urls=(
+            "${base}/${sha}/${rev}.tar.gz"
+            "${base}/refs/heads/android17-release/${rev}.tar.gz"
+            "${base}/refs/heads/android17-qpr1-release/${rev}.tar.gz"
+            "${base}/refs/heads/android17-qpr2-release/${rev}.tar.gz"
+          )
+          ok=0
+          for attempt in 1 2 3; do
+            for url in "${urls[@]}"; do
+              echo "==> attempt ${attempt}: ${url}"
+              rm -f /tmp/clang.tar.gz
+              if ! curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 -o /tmp/clang.tar.gz "${url}"; then
+                continue
+              fi
+              if ! gzip -t /tmp/clang.tar.gz; then
+                echo "::warning::corrupt gzip from ${url}, retrying"
+                continue
+              fi
+              rm -rf clang-stock
+              mkdir -p clang-stock
+              if tar -xzf /tmp/clang.tar.gz -C clang-stock; then
+                ok=1
+                break
+              fi
+              echo "::warning::tar failed for ${url}, retrying"
+            done
+            if [ "${ok}" = "1" ]; then
+              break
+            fi
+            sleep 10
+          done
+          test "${ok}" = "1"
+          test -x clang-stock/bin/clang
+
+      - name: Verify clang
+        run: |
+          set -euxo pipefail
+          clang-stock/bin/clang --version | head -n 2
+          clang-stock/bin/clang --version | grep -q "${CLANG_REV#clang-}"
+
+      - name: Compute kernel release string
+        id: release
+        run: |
+          set -euxo pipefail
+          cd ws/common
+          version=$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)
+          short="${KERNEL_SHA:0:12}"
+          base=$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' "${GITHUB_WORKSPACE}/bootwork/stock.config" | head -n 1)
+          base=$(printf '%s' "${base}" | sed -E 's/-g[0-9a-f]{12}$//')
+          test -n "${base}"
+          localversion="${base}-g${short}"
+          release="${version}${localversion}"
+          echo "KERNEL_RELEASE=${release}" >> "${GITHUB_ENV}"
+          echo "release=${release}" >> "${GITHUB_OUTPUT}"
+          echo "localversion=${localversion}" >> "${GITHUB_OUTPUT}"
+          echo "kernelrelease expected: ${release}"
+
+      - name: Prepare kernel config (stock + APatch + fragments)
+        id: config
+        env:
+          ENABLE_DROIDSPACES: ${{ needs.resolve.outputs.droidspaces }}
+          ENABLE_NTSYNC: ${{ needs.resolve.outputs.ntsync }}
+          ENABLE_EXTRAS: ${{ needs.resolve.outputs.extras }}
+          ENABLE_USB_SERIAL: ${{ needs.resolve.outputs.usb_serial }}
+          ENABLE_BBR_DEFAULT: ${{ needs.resolve.outputs.bbr_default }}
+          ENABLE_NFTABLES: ${{ needs.resolve.outputs.nftables }}
+          ENABLE_NOMOUNT: ${{ needs.resolve.outputs.nomount }}
+        run: |
+          set -euxo pipefail
+          export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
+          args=(
+            --stock bootwork/stock.config
+            --fragment config/hummer_apatch.config
+            --localversion="${{ steps.release.outputs.localversion }}"
+            --out ws/common/.config
+          )
+          if [ "${ENABLE_DROIDSPACES}" = "true" ]; then
+            args+=(--fragment config/hummer_droidspaces.config)
+          fi
+          if [ "${ENABLE_NTSYNC}" = "true" ]; then
+            args+=(--fragment config/hummer_ntsync.config)
+          fi
+          if [ "${ENABLE_EXTRAS}" = "true" ]; then
+            args+=(--fragment config/hummer_extras.config)
+          fi
+          if [ "${ENABLE_USB_SERIAL}" = "true" ]; then
+            args+=(--fragment config/hummer_usbserial.config)
+          fi
+          if [ "${ENABLE_BBR_DEFAULT}" = "true" ]; then
+            args+=(--fragment config/hummer_bbr.config)
+          fi
+          if [ "${ENABLE_NFTABLES}" = "true" ]; then
+            args+=(--fragment config/hummer_nftables.config)
+          fi
+          if [ "${ENABLE_NOMOUNT}" = "true" ]; then
+            args+=(--fragment config/hummer_nomount.config)
+          fi
+          python3 scripts/prepare_config.py "${args[@]}"
+          cd ws/common
+          make ARCH=arm64 LLVM=1 olddefconfig
+
+      - name: Verify config and release string
+        env:
+          LOCALVERSION_VALUE: ${{ steps.release.outputs.localversion }}
+          ENABLE_DROIDSPACES: ${{ needs.resolve.outputs.droidspaces }}
+          ENABLE_NTSYNC: ${{ needs.resolve.outputs.ntsync }}
+          ENABLE_EXTRAS: ${{ needs.resolve.outputs.extras }}
+          ENABLE_USB_SERIAL: ${{ needs.resolve.outputs.usb_serial }}
+          ENABLE_BBR_DEFAULT: ${{ needs.resolve.outputs.bbr_default }}
+          ENABLE_NFTABLES: ${{ needs.resolve.outputs.nftables }}
+          ENABLE_NOMOUNT: ${{ needs.resolve.outputs.nomount }}
+        run: |
+          set -euxo pipefail
+          export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
+          cd ws/common
+          opts="CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL CONFIG_IKCONFIG \
+            CONFIG_KPROBES CONFIG_MODULES CONFIG_EXT4_FS CONFIG_OVERLAY_FS \
+            CONFIG_TMPFS_XATTR CONFIG_DEBUG_INFO_BTF CONFIG_DEBUG_INFO_BTF_MODULES"
+          if [ "${ENABLE_DROIDSPACES}" = "true" ]; then
+            opts="${opts} CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE CONFIG_IPC_NS \
+              CONFIG_PID_NS CONFIG_DEVTMPFS CONFIG_USER_NS CONFIG_MACVLAN \
+              CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_IP6_NF_NAT \
+              CONFIG_IP6_NF_TARGET_MASQUERADE CONFIG_IP_SET \
+              CONFIG_IP_SET_HASH_IP CONFIG_IP_SET_HASH_NET \
+              CONFIG_NETFILTER_XT_SET CONFIG_TMPFS_POSIX_ACL"
+          fi
+          if [ "${ENABLE_NTSYNC}" = "true" ]; then
+            opts="${opts} CONFIG_NTSYNC"
+          fi
+          if [ "${ENABLE_EXTRAS}" = "true" ]; then
+            opts="${opts} CONFIG_NETFILTER_XT_TARGET_HL CONFIG_NTFS3_FS"
+          fi
+          if [ "${ENABLE_USB_SERIAL}" = "true" ]; then
+            opts="${opts} CONFIG_USB_SERIAL CONFIG_USB_SERIAL_CH341 \
+              CONFIG_USB_SERIAL_CP210X CONFIG_USB_SERIAL_PL2303"
+          fi
+          if [ "${ENABLE_BBR_DEFAULT}" = "true" ]; then
+            opts="${opts} CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_DEFAULT CONFIG_DEFAULT_FQ"
+          fi
+          if [ "${ENABLE_NFTABLES}" = "true" ]; then
+            opts="${opts} CONFIG_NF_TABLES CONFIG_NF_TABLES_INET CONFIG_NFT_NAT CONFIG_NFT_COMPAT"
+          fi
+          if [ "${ENABLE_NOMOUNT}" = "true" ]; then
+            opts="${opts} CONFIG_NOMOUNT"
+          fi
+          for opt in ${opts}; do
+            grep -q "^${opt}=y" .config || {
+              echo "::error::missing ${opt} in .config"
+              grep -n "${opt}" .config || true
+              exit 1
+            }
+          done
+          # APatch 需要 KALLSYMS_ALL；如果以后官方 config 改了，这里会先失败。
+          grep -q '^CONFIG_KALLSYMS=y' .config
+          grep -q '^CONFIG_KALLSYMS_ALL=y' .config
+          if grep -q '^CONFIG_KSU=y' .config; then
+            echo "::error::CONFIG_KSU must stay off in the APatch kernel"
+            exit 1
+          fi
+          if [ "${ENABLE_DROIDSPACES}" = "true" ]; then
+            grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' include/linux/sched.h
+            if grep -q '^CONFIG_CFS_BANDWIDTH=y' .config || grep -q '^CONFIG_CGROUP_PIDS=y' .config; then
+              echo "::error::CONFIG_CFS_BANDWIDTH / CONFIG_CGROUP_PIDS must stay off on GKI"
+              exit 1
+            fi
+          fi
+          if [ "${ENABLE_NTSYNC}" = "true" ]; then
+            test -e drivers/misc/ntsync.c
+            grep -q 'config NTSYNC' drivers/misc/Kconfig
+            echo "NTsync driver present in tree"
+          fi
+          if [ "${ENABLE_BBR_DEFAULT}" = "true" ]; then
+            grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' .config
+            grep -q '^CONFIG_DEFAULT_NET_SCH="fq"$' .config
+            echo "BBR + fq are the defaults"
+          fi
+          if [ "${ENABLE_NFTABLES}" = "true" ]; then
+            grep -q 'u8[[:space:]]*gencursor;' include/net/netfilter/nf_tables.h
+            if grep -q 'struct netns_nftables[[:space:]]*nft;' include/net/net_namespace.h; then
+              echo "::error::struct net still contains nft member"
+              exit 1
+            fi
+            for opt in CONFIG_SYN_COOKIES CONFIG_NFT_SYNPROXY CONFIG_NF_FLOW_TABLE CONFIG_NFT_FLOW_OFFLOAD; do
+              if grep -q "^${opt}=y" .config; then
+                echo "::error::${opt} must stay off (it changes an ABI-relevant struct)"
+                exit 1
+              fi
+            done
+            echo "nftables ABI guards OK (no SYN_COOKIES / flow table)"
+          fi
+          if [ "${ENABLE_NOMOUNT}" = "true" ]; then
+            test -e fs/nomount/nomount.c
+            test -e fs/nomount/nomount.h
+            grep -q 'fs/nomount/Kconfig' fs/Kconfig
+            grep -q 'CONFIG_NOMOUNT' fs/Makefile
+            echo "NoMount kernel source present"
+          fi
+          # 页大小 / 页表级别必须与官方 boot.img 的 config 完全一致（vendor_dlkm ABI）
+          for sym in CONFIG_ARM64_4K_PAGES CONFIG_ARM64_16K_PAGES CONFIG_ARM64_64K_PAGES CONFIG_PGTABLE_LEVELS; do
+            want=$(grep -m1 -E "^(# )?${sym}(=| is not set$)" "${GITHUB_WORKSPACE}/bootwork/stock.config" || true)
+            got=$(grep -m1 -E "^(# )?${sym}(=| is not set$)" .config || true)
+            test -n "${want}"
+            if [ "${want}" != "${got}" ]; then
+              echo "::error::${sym} mismatch vs official config: stock='${want}' final='${got}'"
+              exit 1
+            fi
+          done
+          echo "page size / pgtable levels match official config"
+          # 全量比对：除版本串相关和已知 Kconfig 计算符号外，
+          # 任何官方选项被改动都会让构建失败
+          python3 - <<'PY'
+          import os, re, sys
+
+          def parse(path):
+              d = {}
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  for line in fh:
+                      line = line.strip()
+                      m = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(.*)$", line)
+                      if m:
+                          d[m.group(1)] = m.group(2)
+                          continue
+                      m = re.match(r"^# (CONFIG_[A-Za-z0-9_]+) is not set$", line)
+                      if m:
+                          d[m.group(1)] = "n"
+              return d
+
+          stock = parse(os.path.join(os.environ["GITHUB_WORKSPACE"], "bootwork", "stock.config"))
+          final = parse(".config")
+
+          expected_value = {
+              "CONFIG_LOCALVERSION_AUTO": "n",
+              "CONFIG_TMPFS_XATTR": "y",
+              "CONFIG_KALLSYMS": "y",
+              "CONFIG_KALLSYMS_ALL": "y",
+              "CONFIG_KPROBES": "y",
+              "CONFIG_MODULES": "y",
+              "CONFIG_EXT4_FS": "y",
+              "CONFIG_OVERLAY_FS": "y",
+          }
+          if os.environ.get("ENABLE_DROIDSPACES") == "true":
+              expected_value.update({
+                  "CONFIG_SYSVIPC": "y",
+                  "CONFIG_POSIX_MQUEUE": "y",
+                  "CONFIG_PID_NS": "y",
+                  "CONFIG_DEVTMPFS": "y",
+                  "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE": "y",
+                  "CONFIG_USER_NS": "y",
+                  "CONFIG_IP6_NF_NAT": "y",
+                  "CONFIG_MACVLAN": "y",
+                  "CONFIG_NETFILTER_XT_TARGET_LOG": "y",
+                  "CONFIG_NETFILTER_XT_MATCH_RECENT": "y",
+                  "CONFIG_IP_SET": "y",
+                  "CONFIG_TMPFS_POSIX_ACL": "y",
+                  "CONFIG_NF_LOG_SYSLOG": "y",
+                  "CONFIG_NF_LOG_IPV6": "y",
+              })
+          if os.environ.get("ENABLE_EXTRAS") == "true":
+              expected_value.update({
+                  "CONFIG_NETFILTER_XT_TARGET_HL": "y",
+                  "CONFIG_NTFS3_FS": "y",
+                  "CONFIG_NTFS3_LZX_XPRESS": "y",
+                  "CONFIG_NTFS3_FS_POSIX_ACL": "y",
+              })
+          if os.environ.get("ENABLE_USB_SERIAL") == "true":
+              expected_value.update({
+                  "CONFIG_USB_SERIAL": "y",
+                  "CONFIG_USB_SERIAL_CH341": "y",
+                  "CONFIG_USB_SERIAL_CP210X": "y",
+                  "CONFIG_USB_SERIAL_PL2303": "y",
+              })
+          if os.environ.get("ENABLE_BBR_DEFAULT") == "true":
+              expected_value.update({
+                  "CONFIG_DEFAULT_BBR": "y",
+                  "CONFIG_DEFAULT_CUBIC": "n",
+                  "CONFIG_DEFAULT_TCP_CONG": '"bbr"',
+                  "CONFIG_NET_SCH_DEFAULT": "y",
+                  "CONFIG_DEFAULT_FQ": "y",
+                  "CONFIG_DEFAULT_PFIFO_FAST": "n",
+                  "CONFIG_DEFAULT_NET_SCH": '"fq"',
+              })
+          if os.environ.get("ENABLE_NFTABLES") == "true":
+              expected_value.update({
+                  "CONFIG_NF_TABLES": "y",
+                  "CONFIG_NETFILTER_NETLINK_OSF": "y",
+                  "CONFIG_SYN_COOKIES": "n",
+                  "CONFIG_NF_FLOW_TABLE": "n",
+                  "CONFIG_NFT_SYNPROXY": "n",
+              })
+          if os.environ.get("ENABLE_NOMOUNT") == "true":
+              expected_value.update({
+                  "CONFIG_NOMOUNT": "y",
+              })
+          computed = {"CONFIG_MODULE_SCMVERSION", "CONFIG_RUST_IS_AVAILABLE"}
+
+          problems = []
+          for sym, old in stock.items():
+              if sym in computed or sym == "CONFIG_LOCALVERSION":
+                  continue
+              new = final.get(sym)
+              if new is None:
+                  problems.append(f"{sym}: missing in final (stock={old})")
+                  continue
+              if sym in expected_value:
+                  if new != expected_value[sym]:
+                      problems.append(f"{sym}: expected {expected_value[sym]}, got {new}")
+                  continue
+              if new != old:
+                  problems.append(f"{sym}: stock={old} final={new}")
+
+          if problems:
+              print("::error::final .config deviates from official boot.img config")
+              for p in problems[:50]:
+                  print("  " + p)
+              sys.exit(1)
+          new_symbols = len(set(final) - set(stock))
+          print(f"config guard OK: {len(stock)} official symbols kept, {new_symbols} new symbols added")
+          PY
+          grep -q "^CONFIG_LOCALVERSION=\"${LOCALVERSION_VALUE}\"$" .config
+          test "$(make -s ARCH=arm64 LLVM=1 KERNELRELEASE="${KERNEL_RELEASE}" kernelrelease)" = "${KERNEL_RELEASE}"
+          echo "kernelrelease OK: ${KERNEL_RELEASE}"
+
+      - name: Install UAPI headers
+        run: |
+          set -euxo pipefail
+          export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
+          cd ws/common
+          if [ ! -d usr/include ]; then
+            make ARCH=arm64 LLVM=1 headers_install
+          fi
+          test -d usr/include
+          echo "usr/include ready"
+
+      - name: Build kernel Image
+        run: |
+          set -euxo pipefail
+          export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
+          cd ws/common
+          make ARCH=arm64 LLVM=1 -j"$(nproc)" Image \
+            KERNELRELEASE="${KERNEL_RELEASE}" \
+            KBUILD_BUILD_USER=nobody \
+            KBUILD_BUILD_HOST=android-build
+          ls -lh arch/arm64/boot/Image
+          strings arch/arm64/boot/Image | grep -m1 "Linux version"
+          strings arch/arm64/boot/Image | grep -q "Linux version ${KERNEL_RELEASE} "
+
+      - name: Repack clean boot.img
+        run: |
+          set -euxo pipefail
+          cd bootwork
+          cp ../ws/common/arch/arm64/boot/Image kernel
+          ./magiskboot repack stock-boot.img "../boot-${BUILD_DATE}-${VARIANT}.img"
+          ls -lh "../boot-${BUILD_DATE}-${VARIANT}.img"
+          strings "../boot-${BUILD_DATE}-${VARIANT}.img" | grep -m1 "Linux version"
+
+      - name: Download official KernelPatch tools
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 --retry-all-errors -o kptools-linux "${KPTOOLS_URL}"
+          if [ -n "${KPTOOLS_SHA256}" ]; then
+            echo "${KPTOOLS_SHA256}  kptools-linux" | sha256sum -c -
+          fi
+          curl -fL --retry 3 --retry-all-errors -o kpimg-android "${KPIMG_URL}"
+          if [ -n "${KPIMG_SHA256}" ]; then
+            echo "${KPIMG_SHA256}  kpimg-android" | sha256sum -c -
+          fi
+          chmod 755 kptools-linux
+          ./kptools-linux -v
+          ./kptools-linux -l -k kpimg-android | tee kpimg-info.txt
+          ls -lh kptools-linux kpimg-android
+
+      - name: Verify APatch requirements in built Image
+        run: |
+          set -euxo pipefail
+          ./kptools-linux -f -i ws/common/arch/arm64/boot/Image > apatch-ikconfig.txt
+          grep -q '^CONFIG_KALLSYMS=y' apatch-ikconfig.txt
+          grep -q '^CONFIG_KALLSYMS_ALL=y' apatch-ikconfig.txt
+          grep -q '^CONFIG_MODULES=y' apatch-ikconfig.txt
+          echo "APatch KernelPatch requirements OK (KALLSYMS + KALLSYMS_ALL)"
+
+      - name: Pre-patch boot.img with KernelPatch (manager signature mode)
+        if: ${{ inputs.pre_patch_apatch == true }}
+        run: |
+          set -euxo pipefail
+          mkdir -p apatchwork
+          cp "boot-${BUILD_DATE}-${VARIANT}.img" apatchwork/boot.img
+          cd apatchwork
+          ../kptools-linux unpack boot.img
+          test -s kernel
+          # 不传 -S/-s：root_superkey 留空，APatch 管理器靠官方签名获得授权。
+          ../kptools-linux -p -i kernel -k ../kpimg-android -o kernel.patched
+          test -s kernel.patched
+          mv kernel.patched kernel
+          ../kptools-linux repack boot.img
+          test -s new-boot.img
+          ../kptools-linux -l -i kernel | tee kernel-apatch-info.txt
+          grep -q 'patched=true' kernel-apatch-info.txt
+          ../kptools-linux -f -i kernel > apatch-ikconfig.txt
+          grep -q '^CONFIG_KALLSYMS=y' apatch-ikconfig.txt
+          grep -q '^CONFIG_KALLSYMS_ALL=y' apatch-ikconfig.txt
+          strings new-boot.img | grep -m1 "Linux version"
+          mv new-boot.img "../boot-${BUILD_DATE}-${VARIANT}-prepatch.img"
+          cd ..
+          ls -lh boot-*.img
+
+      - name: Package helper modules
+        run: |
+          set -euxo pipefail
+          mkdir -p modules-zip
+          ( cd modules/ntsync && zip -r9 "${GITHUB_WORKSPACE}/modules-zip/NTsync-perm.zip" . >/dev/null )
+          ( cd modules/bbr   && zip -r9 "${GITHUB_WORKSPACE}/modules-zip/BBR-enable.zip" . >/dev/null )
+          ( cd modules/logbox && zip -r9 "${GITHUB_WORKSPACE}/modules-zip/LogBox.zip" . >/dev/null )
+          unzip -l modules-zip/NTsync-perm.zip
+          unzip -l modules-zip/BBR-enable.zip
+          unzip -l modules-zip/LogBox.zip
+
+      - name: Download official APatch manager APK
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 --retry-all-errors -o "APatch-manager.apk" "${APATCH_MANAGER_APK_URL}"
+          if [ -n "${APATCH_MANAGER_APK_SHA256}" ]; then
+            echo "${APATCH_MANAGER_APK_SHA256}  APatch-manager.apk" | sha256sum -c -
+          fi
+          ls -lh "APatch-manager.apk"
+
+      - name: Write build info
+        run: |
+          set -euxo pipefail
+          cp ws/common/.config kernel.config
+          {
+            echo "device: ${DEVICE}"
+            echo "lineage_build: ${BUILD_DATE}"
+            echo "variant: ${VARIANT}"
+            echo "manifest: ${MANIFEST_URL}"
+            echo "boot_url: ${BOOT_URL}"
+            echo "boot_sha256: ${BOOT_SHA256:-unknown}"
+            echo "kernel_release: ${KERNEL_RELEASE}"
+            echo "kernel_sha: ${KERNEL_SHA}"
+            echo "modules_sha: ${MODULES_SHA}"
+            echo "devicetrees_sha: ${DEVICETREES_SHA}"
+            echo "root_manager: APatch"
+            echo "apatch_manager: ${APATCH_MANAGER_TAG}"
+            echo "apatch_manager_apk: ${APATCH_MANAGER_APK_NAME}"
+            echo "apatch_manager_apk_url: ${APATCH_MANAGER_APK_URL}"
+            echo "kernelpatch_version: ${KP_VERSION}"
+            echo "apatch_prepatched: ${PRE_PATCH_APATCH}"
+            echo "apatch_superkey: none (manager signature mode)"
+            echo "susfs_enabled: false"
+            echo "kernelsu_enabled: false"
+            echo "droidspaces_enabled: ${ENABLE_DROIDSPACES}"
+            echo "ntsync_enabled: ${ENABLE_NTSYNC}"
+            echo "extras_enabled: ${ENABLE_EXTRAS}"
+            echo "usb_serial_enabled: ${ENABLE_USB_SERIAL}"
+            echo "bbr_default: ${ENABLE_BBR_DEFAULT}"
+            echo "nftables_enabled: ${ENABLE_NFTABLES}"
+            echo "nftables_synproxy: false"
+            echo "nomount_enabled: ${ENABLE_NOMOUNT}"
+            echo "nomount_mode: built-in"
+            echo "nomount_commit: ${NOMOUNT_COMMIT}"
+            echo "toolchain: ${CLANG_REV}"
+            echo "manager_apk: APatch-manager.apk"
+            echo "manager_apk_sha256: ${APATCH_MANAGER_APK_SHA256}"
+            echo "kptools_sha256: ${KPTOOLS_SHA256}"
+            echo "kpimg_sha256: ${KPIMG_SHA256}"
+          } | tee build-info.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: hummer-apatch-${{ needs.resolve.outputs.date }}${{ needs.resolve.outputs.tag_suffix }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            modules-zip/*.zip
+            boot-*.img
+            APatch-manager.apk
+            build-info.txt
+            kernel.config
+            bootwork/stock.config
+            kpimg-info.txt
+            apatch-ikconfig.txt
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          title="LineageOS 24.0 ${BUILD_DATE} · hummer · APatch"
+          if [ "${ENABLE_DROIDSPACES}" = "true" ]; then
+            title="${title} + Droidspaces"
+          fi
+          if [ "${ENABLE_NTSYNC}" = "true" ]; then
+            title="${title} + NTsync"
+          fi
+          if [ "${ENABLE_EXTRAS}" = "true" ]; then
+            title="${title} + extras"
+          fi
+          if [ "${ENABLE_USB_SERIAL}" = "true" ]; then
+            title="${title} + USB serial"
+          fi
+          if [ "${ENABLE_NFTABLES}" = "true" ]; then
+            title="${title} + nftables"
+          fi
+          if [ "${ENABLE_NOMOUNT}" = "true" ]; then
+            title="${title} + NoMount"
+          fi
+          case "${TAG_SUFFIX:-}" in
+            ""|-apatch) ;;
+            *) title="${title} (${TAG_SUFFIX#-})" ;;
+          esac
+
+          if [ "${PRE_PATCH_APATCH}" = "true" ]; then
+            patched_note="- 预修补镜像: boot-${BUILD_DATE}-${VARIANT}-prepatch.img（已注入 KernelPatch ${KP_VERSION}，fastboot flash boot 后安装官方 APatch 管理器即可）"
+            clean_note="- 未修补镜像: boot-${BUILD_DATE}-${VARIANT}.img（交给 APatch 管理器自行修补，适合想自定义 SuperKey 的用户）"
+          else
+            patched_note="- 未生成预修补镜像（pre_patch_apatch=false）"
+            clean_note="- 镜像: boot-${BUILD_DATE}-${VARIANT}.img（用 APatch 管理器修补并安装）"
+          fi
+
+          cat > release-notes.md <<EOF
+          ## ${title}
+
+          - ROM 构建: ${BUILD_DATE}
+          - manifest: ${MANIFEST_URL}
+          - 内核版本: ${KERNEL_RELEASE}
+          - 内核 commit: ${KERNEL_SHA}
+          - modules commit: ${MODULES_SHA}
+          - devicetrees commit: ${DEVICETREES_SHA}
+          - Root 管理器: APatch ${APATCH_MANAGER_TAG}
+          - KernelPatch: ${KP_VERSION}
+          - APatch 预修补: $( [ "${PRE_PATCH_APATCH}" = "true" ] && echo "是（无 SuperKey，管理器签名验证模式）" || echo "否" )
+          - SUSFS / KernelSU: 未启用（APatch 与 SukiSU 驱动互斥）
+          - 容器支持: $( [ "${ENABLE_DROIDSPACES}" = "true" ] && echo "Droidspaces（SYSVIPC kABI 补丁 + namespace/netfilter 配置）" || echo "未启用" )
+          - NTsync: $( [ "${ENABLE_NTSYNC}" = "true" ] && echo "已启用（/dev/ntsync，Wine / Proton / Winlator）" || echo "未启用" )
+          - 扩展功能: $( [ "${ENABLE_EXTRAS}" = "true" ] && echo "TTL target / NTFS3" || echo "未启用" )
+          - nftables: $( [ "${ENABLE_NFTABLES}" = "true" ] && echo "NF_TABLES + NFT_*（内建；不含 synproxy，保持 struct net ABI）" || echo "未启用" )
+          - NoMount: $( [ "${ENABLE_NOMOUNT}" = "true" ] && echo "内核内建 CONFIG_NOMOUNT（仍需安装 NoMount 元模块）" || echo "未启用" )
+          - USB 串口: $( [ "${ENABLE_USB_SERIAL}" = "true" ] && echo "CH341 / CP210x / PL2303（内置 USB_SERIAL）" || echo "仅厂商提供的 FTDI" )
+          - BBR: $( [ "${ENABLE_BBR_DEFAULT}" = "true" ] && echo "默认拥塞控制 = bbr + fq" || echo "cubic（可装 BBR-enable 模块切换）" )
+          - 辅助模块: NTsync-perm.zip（/dev/ntsync 权限）、BBR-enable.zip（运行时切换 BBR）、LogBox.zip（日志查看/导出/清理）
+          - CVE-2026-43499: 6.6.144 上游已包含修复
+          - 工具链: ${CLANG_REV}
+          - 管理器: APatch-manager.apk (${APATCH_MANAGER_APK_SHA256})
+
+          ### 源码
+
+          - kernel: https://github.com/LineageOS/android_kernel_oneplus_sm8750/commit/${KERNEL_SHA}
+          - modules: https://github.com/LineageOS/android_kernel_oneplus_sm8750-modules/commit/${MODULES_SHA}
+          - devicetrees: https://github.com/LineageOS/android_kernel_oneplus_sm8750-devicetrees/commit/${DEVICETREES_SHA}
+          - APatch: https://github.com/bmax121/APatch/releases/tag/${APATCH_MANAGER_TAG}
+          - KernelPatch: https://github.com/bmax121/KernelPatch/releases/tag/${KP_VERSION}
+          - NoMount: https://github.com/maxsteeel/nomount/commit/${NOMOUNT_COMMIT}
+          - 第三方组件与许可证: https://github.com/${GH_REPO}/blob/main/THIRD_PARTY_NOTICES.md
+
+          ### 刷入
+
+          ${patched_note}
+          ${clean_note}
+          - 管理器: 安装 APatch-manager.apk（必须用官方签名包；重签名/调试包不会被内核信任）
+          - 预修补镜像刷入后不需要 SuperKey；APatch 新版本通过管理器签名验证授权 root。
+          - 想自己设置 SuperKey 或使用 OTA 保留 root：用未修补镜像交给 APatch 管理器“修补并安装”。
+          - 首次刷入如果 AVB 报错，补一次：
+            fastboot --disable-verity --disable-verification flash vbmeta vbmeta.img
+
+          ### 注意
+
+          - 仅适用于 LineageOS 24.0 ${BUILD_DATE}（或内核版本与 ${KERNEL_RELEASE} 一致的构建）。
+          - 不要刷入别人修补过的 boot.img；刷前备份原厂 boot，回滚用官方同版本 boot.img。
+          - APatch 与 KernelSU/SukiSU 不能同时使用；本内核没有内置 CONFIG_KSU。
+          - 预修补镜像不包含 SuperKey，安全性依赖官方 APatch 管理器签名；不要安装来路不明的重签名管理器。
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "release exists, updating assets in place"
+            gh release upload "${TAG}" \
+              modules-zip/*.zip \
+              boot-*.img \
+              APatch-manager.apk \
+              build-info.txt \
+              kernel.config \
+              bootwork/stock.config \
+              kpimg-info.txt \
+              apatch-ikconfig.txt \
+              --clobber
+            gh release edit "${TAG}" --title "${title}" --notes-file release-notes.md
+            case "${TAG_SUFFIX:-}" in
+              "") gh release edit "${TAG}" --latest ;;
+              *-test) gh release edit "${TAG}" --prerelease ;;
+              *) gh release edit "${TAG}" --latest=false ;;
+            esac
+          else
+            create_flags=(--title "${title}" --notes-file release-notes.md)
+            case "${TAG_SUFFIX:-}" in
+              "") create_flags+=(--latest) ;;
+              *-test) create_flags+=(--prerelease) ;;
+              *) create_flags+=(--latest=false) ;;
+            esac
+            gh release create "${TAG}" "${create_flags[@]}" \
+              modules-zip/*.zip \
+              boot-*.img \
+              APatch-manager.apk \
+              build-info.txt \
+              kernel.config \
+              bootwork/stock.config \
+              kpimg-info.txt \
+              apatch-ikconfig.txt
+          fi
