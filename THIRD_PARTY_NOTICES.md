@@ -1,6 +1,6 @@
 # 第三方组件与许可证 / Third-Party Notices
 
-本仓库（`oneplus-sukisu-lineageos24`）的**构建脚本、配置、模块、文档**由 Dry-Earth 编写，
+本仓库（`Dry-Earth/ace5PRO-APatch-kernel`）的**构建脚本、配置、模块、文档**由 Dry-Earth 编写，
 以 **GPL-2.0** 发布（见根目录 [`LICENSE`](LICENSE)）。
 
 发布的二进制（`boot.img`、`AnyKernel3 zip`）由下列第三方开源组件构建而成。这些组件仍归

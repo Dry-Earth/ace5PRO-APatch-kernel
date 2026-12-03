@@ -122,6 +122,19 @@ adb shell su -c 'cat /proc/kallsyms >/dev/null && echo kallsyms-ok'
 - 刷前备份原厂 `boot.img`；回滚用官方同版本 boot。
 - 本工作流默认手动触发，不自动跟 nightly。需要定时构建时，再给 `build-apatch.yml` 加 `schedule`。
 
+## 验证记录
+
+2026-12-03 的 `-test` 验证构建（Actions run `47131342143`，不发布 Release）：
+
+- APatch 管理器：`11289`
+- KernelPatch：`0.13.9`（从 APatch 的 `app/src/main/cpp/version` 自动解析）
+- 预修补：`patched=true`，`root_superkey` 全 0（管理器签名验证模式）
+- `boot-20261127-apatch.img` / `boot-20261127-apatch-prepatch.img` 均约 96 MB
+- `kptools -f` 校验 `CONFIG_KALLSYMS=y` / `CONFIG_KALLSYMS_ALL=y` 通过
+- 官方 APatch 管理器 APK sha256 校验通过
+
+真机刷入后还需要确认：APatch 管理器能授权 root、模块可安装、重启后 root 保持。
+
 ## 相关链接
 
 - APatch: https://github.com/bmax121/APatch
